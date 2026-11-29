@@ -123,7 +123,9 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
         for d in docs_all:
             f.write(json.dumps({"text": d, "src": "synthetic"}, ensure_ascii=False) + "\n")
 
-    cfg_path = REPO / "configs/dgx_final_mingram.yaml"
+    cfg_path = tmp_path / "synthetic_config.yaml"
+    template = (REPO / "configs/dgx_final_mingram.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(template.replace("production: true\n", ""), encoding="utf-8")
     overrides = [
         f"paths.raw={json.dumps(str(raw_dir))}",
         f"paths.clean={json.dumps(str(clean_dir))}",
@@ -182,25 +184,29 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
         def __init__(self, token=None):
             self.ops = []
 
-        def repo_info(self, repo, repo_type="model", timeout=20):
-            return SimpleNamespace(private=True, sha="0" * 40)
+        def repo_info(self, repo, repo_type="model", timeout=20, revision=None):
+            return SimpleNamespace(private=True, sha=revision or "0" * 40)
 
         def create_commit(self, repo, repo_type="model", parent_commit=None, operations=None, commit_message=None):
             self.ops = operations
             return SimpleNamespace(oid="1" * 40)
 
-        def get_paths_info(self, repo, paths=None, revision=None, repo_type="model"):
-            op_sizes = {op.path_in_repo: Path(op.path_or_fileobj).stat().st_size for op in self.ops}
-            return [SimpleNamespace(path=p, size=op_sizes[p]) for p in (paths or []) if p in op_sizes]
+        def list_repo_files(self, *args, **kwargs):
+            return []
+
+        def hf_hub_download(self, *, filename, revision, local_dir, **kwargs):
+            op = next(o for o in self.ops if o.path_in_repo == filename)
+            target = Path(local_dir) / Path(filename).name
+            payload = Path(op.path_or_fileobj).read_bytes()
+            target.write_bytes(payload)
+            return str(target)
 
     import huggingface_hub
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
-    pushed = mtv.verify_and_package(
-        artifact_dir=art_dir,
-        heldout_path=heldout,
-        push_hub="Akzhai/mom-bpe-dgx-results-private",
-        hub_prefix="main_tokenizer",
-    )
+    pushed = mtv._publish_verified_package(
+            art_dir, json.loads((art_dir / "production_manifest.json").read_bytes()),
+            {}, heldout, "Akzhai/mom-bpe-dgx-results-private", "main_tokenizer",
+        )
     assert os.environ.get("HF_HUB_DISABLE_XET") == "1"
     assert pushed["hub_upload"]["prefix"] == "main_tokenizer"
     assert pushed["hub_upload"]["files_uploaded"] >= 5
@@ -209,7 +215,9 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
 
 
 def test_discover_artifact_dir_best_priority_and_no_mtime_fallback(tmp_path):
-    cfg_path = REPO / "configs/dgx_final_mingram.yaml"
+    cfg_path = tmp_path / "synthetic_config.yaml"
+    template = (REPO / "configs/dgx_final_mingram.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(template.replace("production: true\n", ""), encoding="utf-8")
     runs_dir = tmp_path / "runs"
     run_root = runs_dir / "disc_test"
     older = run_root / "variants" / "z_variant"

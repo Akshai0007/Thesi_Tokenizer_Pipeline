@@ -26,8 +26,8 @@ def test_hf_hub_store_read_only_blocks_writes(tmp_path):
             self.created = False
             self.committed = False
 
-        def repo_info(self, repo, repo_type="model"):
-            return SimpleNamespace(private=True, sha="a" * 40)
+        def repo_info(self, repo, repo_type="model", revision=None):
+            return SimpleNamespace(private=True, sha=revision or "a" * 40)
 
         def create_repo(self, *args, **kwargs):
             self.created = True
@@ -100,7 +100,9 @@ def test_main_tok_verify_remote_size_verification_and_immutable_manifest(tmp_pat
         encoding="utf-8",
     )
 
-    cfg_path = REPO / "configs/dgx_final_mingram.yaml"
+    cfg_path = tmp_path / "synthetic_config.yaml"
+    template = (REPO / "configs/dgx_final_mingram.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(template.replace("production: true\n", ""), encoding="utf-8")
     overrides = [
         f"paths.raw={json.dumps(str(raw_dir))}",
         f"paths.clean={json.dumps(str(clean_dir))}",
@@ -135,31 +137,32 @@ def test_main_tok_verify_remote_size_verification_and_immutable_manifest(tmp_pat
         def __init__(self, token=None):
             self.ops = []
 
-        def repo_info(self, repo, repo_type="model", timeout=20):
-            return SimpleNamespace(private=True, sha="0" * 40)
+        def repo_info(self, repo, repo_type="model", timeout=20, revision=None):
+            return SimpleNamespace(private=True, sha=revision or "0" * 40)
 
         def create_commit(self, repo, repo_type="model", parent_commit=None, operations=None, commit_message=None):
             self.ops = operations
             return SimpleNamespace(oid="f" * 40)
 
-        def get_paths_info(self, repo, paths=None, revision=None, repo_type="model"):
-            # Drop one file and corrupt one size
-            out = []
-            for idx, p in enumerate(paths or []):
-                if idx == 0:
-                    out.append(SimpleNamespace(path=p, size=1))
-            return out
+        def list_repo_files(self, *args, **kwargs):
+            return []
+
+        def hf_hub_download(self, *, filename, revision, local_dir, **kwargs):
+            op = next(o for o in self.ops if o.path_in_repo == filename)
+            target = Path(local_dir) / Path(filename).name
+            payload = Path(op.path_or_fileobj).read_bytes()
+            payload = bytes([payload[0] ^ 1]) + payload[1:]
+            target.write_bytes(payload)
+            return str(target)
 
     import huggingface_hub
 
     monkeypatch.setenv("HF_TOKEN", "hf_dummy")
     monkeypatch.setattr(huggingface_hub, "HfApi", BrokenRemoteSizeApi)
     with pytest.raises(RuntimeError, match="verification failed"):
-        mtv.verify_and_package(
-            artifact_dir=art_dir,
-            heldout_path=heldout,
-            push_hub="Akzhai/mom-bpe-dgx-results-private",
-            hub_prefix="main_tokenizer",
+        mtv._publish_verified_package(
+            art_dir, json.loads((art_dir / "production_manifest.json").read_bytes()),
+            {}, heldout, "Akzhai/mom-bpe-dgx-results-private", "main_tokenizer",
         )
     assert (art_dir / "production_manifest.json").read_bytes() == manifest_bytes_before
     assert not (art_dir / "hub_upload_receipt.json").exists()
@@ -168,25 +171,29 @@ def test_main_tok_verify_remote_size_verification_and_immutable_manifest(tmp_pat
         def __init__(self, token=None):
             self.ops = []
 
-        def repo_info(self, repo, repo_type="model", timeout=20):
-            return SimpleNamespace(private=True, sha="0" * 40)
+        def repo_info(self, repo, repo_type="model", timeout=20, revision=None):
+            return SimpleNamespace(private=True, sha=revision or "0" * 40)
 
         def create_commit(self, repo, repo_type="model", parent_commit=None, operations=None, commit_message=None):
             self.ops = operations
             return SimpleNamespace(oid="e" * 40)
 
-        def get_paths_info(self, repo, paths=None, revision=None, repo_type="model"):
-            op_sizes = {op.path_in_repo: Path(op.path_or_fileobj).stat().st_size for op in self.ops}
-            return [SimpleNamespace(path=p, size=op_sizes[p]) for p in (paths or []) if p in op_sizes]
+        def list_repo_files(self, *args, **kwargs):
+            return []
+
+        def hf_hub_download(self, *, filename, revision, local_dir, **kwargs):
+            op = next(o for o in self.ops if o.path_in_repo == filename)
+            target = Path(local_dir) / Path(filename).name
+            payload = Path(op.path_or_fileobj).read_bytes()
+            target.write_bytes(payload)
+            return str(target)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", GoodRemoteApi)
     manifest_bytes_before = (art_dir / "production_manifest.json").read_bytes()
-    out = mtv.verify_and_package(
-        artifact_dir=art_dir,
-        heldout_path=heldout,
-        push_hub="Akzhai/mom-bpe-dgx-results-private",
-        hub_prefix="main_tokenizer",
-    )
+    out = mtv._publish_verified_package(
+            art_dir, json.loads((art_dir / "production_manifest.json").read_bytes()),
+            {}, heldout, "Akzhai/mom-bpe-dgx-results-private", "main_tokenizer",
+        )
     assert (art_dir / "production_manifest.json").read_bytes() == manifest_bytes_before
     receipt = json.loads((art_dir / "hub_upload_receipt.json").read_text(encoding="utf-8"))
     assert receipt["revision"] == "e" * 40
@@ -229,3 +236,22 @@ def test_run_dgx_main_mingram_shell_opt_in_and_dry_run(tmp_path):
     res_fail = subprocess.run([bash_exe, str(script)], cwd=REPO, env=env_fail, capture_output=True, text=True)
     assert res_fail.returncode != 0
     assert "HF_REPO must be set" in res_fail.stderr
+
+    blocked = env.copy()
+    blocked["EXTRA_SETS"] = "store=hf_hub sync.enabled=true"
+    result = subprocess.run([bash_exe, str(script)], cwd=REPO, env=blocked, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "cannot override Hub authorization" in result.stderr
+
+
+def test_resolved_production_hub_access_rejects_conflicts():
+    from mltok.runner import load_config
+
+    cfg = REPO / "configs/dgx_final_mingram.yaml"
+    store = {"type": "hf_hub", "repo": "example/mock", "private": True, "read_only": False}
+    with pytest.raises(ValueError, match="authorization"):
+        load_config(str(cfg), {"store": store})
+    with pytest.raises(ValueError, match="authorization"):
+        load_config(str(cfg), {"store": store, "hub_access": "restore"})
+    assert load_config(str(cfg), {"store": {**store, "read_only": True},
+                                 "hub_access": "restore"})["store"]["read_only"]

@@ -11,6 +11,7 @@ it depends on, so swapping a plugin file recomputes exactly what depended on it)
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -28,12 +29,13 @@ import yaml
 from . import registry
 from .contracts import TrainContext
 from .gpu import cap_memory, gpu_count, wait_for_gpu
+from .lib.artifact_paths import extended_path
 from .lib.atomic import atomic_writer
 from .lib.backends import HubBackend
 from .lib.bpe_core import DEFAULT_SPECIALS
 from .lib.io import count_words, data_fingerprint, iter_docs, iter_texts, list_shards
 from .registry import fingerprint, keyhash, make, slug, spec_of
-from .snapshots import Snapshots, pending_restore_path, restored_corpus_path
+from .snapshots import Snapshots, file_identity, identity, pending_restore_path, restored_corpus_path
 from .sync import Sync
 
 DEFAULT_METRICS = ["basic", "structure", "roundtrip", "stress"]
@@ -50,13 +52,37 @@ def se_diff(a: dict, b: dict) -> float:
 
 
 def load_config(path: str, overrides: dict | None = None) -> dict:
-    cfg = yaml.safe_load(Path(path).read_text())
+    cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    protected = cfg.get("production") is True
     for k, v in (overrides or {}).items():
         d = cfg
         parts = k.split(".")
+        if protected and parts[0] == "production":
+            raise ValueError("Production policy cannot be overridden")
         for p in parts[:-1]:
             d = d.setdefault(p, {})
         d[parts[-1]] = v
+    if protected:
+        from .lib.heldout import FLORES_RECEIPT
+        required = [f for f in cfg.get("filters", []) if isinstance(f, dict) and f.get("type") == "decontaminate"]
+        if (len(required) != 1 or required[0].get("strict") is not True
+                or Path(required[0].get("receipt_path", "")).resolve() != FLORES_RECEIPT
+                or cfg.get("ingest", {}).get("strict_sources") is not True
+                or cfg.get("split", {}).get("strict_balance") is not True
+                or cfg.get("components", {}).get("normalizer") != json.loads(FLORES_RECEIPT.read_bytes())["normalizer"]):
+            raise ValueError("Production requires strict source, balance and pinned FLORES policies")
+        store = spec_of(cfg.get("store", "none"))
+        access = cfg.get("hub_access", "disabled")
+        if access not in ("disabled", "restore", "sync"):
+            raise ValueError("Invalid production Hub access mode")
+        if store["type"] == "hf_hub":
+            if (access == "disabled" or store.get("private") is not True
+                    or store.get("read_only") is not (access == "restore")
+                    or cfg.get("sync", {}).get("enabled") is not True
+                    or (access == "sync" and cfg.get("sync", {}).get("restore", True) is not False)):
+                raise ValueError("Production Hub store conflicts with explicit authorization")
+        elif store["type"] != "none" or access != "disabled":
+            raise ValueError("Production Hub authorization requires an explicitly configured private store")
     return cfg
 
 
@@ -64,11 +90,51 @@ def _log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def verified_clean_generation(cfg, required_heldout=None):
+    from .lib.heldout import FLORES_RECEIPT
+
+    clean = Path(cfg["paths"]["clean"])
+    receipt = clean / "clean_stats.json"
+    stats = json.loads(receipt.read_bytes())
+    raw = stats.get("raw_identity", {})
+    expected = {k: identity(cfg[k]) for k in ("sources", "split", "filters")}
+    if (any(raw.get(k) != value for k, value in expected.items())
+            or not isinstance(raw.get("sha256"), str)
+            or stats.get("quota_basis") != "canonical_utf8"
+            or stats.get("canonical_normalizer") != cfg["components"]["normalizer"]
+            or stats.get("train_bytes", 0) <= 0
+            or (stats.get("target_train_bytes", 0) and stats["train_bytes"] > stats["target_train_bytes"])):
+        raise ValueError("Cleaning receipt is incompatible with the production configuration")
+    flores_digest = hashlib.sha256(FLORES_RECEIPT.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    refs = stats.get("heldout_identities", [])
+    if len(refs) != 1 or refs[0].get("receipt_sha256") != flores_digest or (
+            required_heldout is not None and refs[0] != required_heldout):
+        raise ValueError("Cleaning receipt does not bind the pinned FLORES input")
+    actual = {k: data_fingerprint(list_shards(clean / k)) for k in ("train", "eval")}
+    if actual != stats.get("clean_fingerprints"):
+        raise ValueError("Cleaned corpus failed SHA-256 verification")
+    return {"receipt_sha256": file_identity(receipt)[1], **actual}
+
+
+def production_tokenizer_inventory(directory, filenames):
+    from .lib.artifact_paths import relative_path, unlinked_path
+
+    result = {}
+    for name in filenames:
+        path = unlinked_path(directory / relative_path(name))
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing completed tokenizer artifact: {name}")
+        size, digest = file_identity(path)
+        result[name] = {"size": size, "sha256": digest}
+    return result
+
+
 class Run:
     def __init__(self, cfg: dict):
         registry.load_plugins(cfg.get("plugins_dir", []))
         self.cfg = cfg
-        self.root = Path(cfg["paths"]["runs"]) / cfg["name"]
+        root = Path(cfg["paths"]["runs"]) / cfg["name"]
+        self.root = extended_path(root)
         if pending_restore_path(self.root).exists():
             raise RuntimeError("Finish the interrupted snapshot restore before running experiments.")
         clean = Path(cfg["paths"]["clean"])
@@ -181,18 +247,48 @@ class Run:
         return wc
 
     # ---------------------------------------------------------------- stage: tokenizer
+    def verified_production_variant(self, v):
+        directory = self.vdir(v)
+        marker = directory / "tokenizer.ok"
+        record = json.loads(marker.read_bytes())
+        variant = json.loads((directory / "variant.json").read_bytes())
+        expected = self.production_tokenizer_identity(v)
+        files = record.get("_artifact_identity")
+        required = {"ml-mingram.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}
+        if (variant != v or record.get("_production_identity") != expected or type(files) is not dict
+                or not required <= files.keys() or not files.keys() <= required | {"chat_template.jinja"}
+                or files != production_tokenizer_inventory(directory, files)):
+            raise ValueError("Incomplete or incompatible production tokenizer identity")
+        return record
+
+    def production_tokenizer_identity(self, v):
+        return {"configuration": identity({k: self.cfg[k] for k in (
+                    "components", "filters", "split", "sources", "resources", "search", "metrics")
+                    if k in self.cfg}),
+                "tok_key": self.tok_key(v), "specials": self.specials,
+                "clean": verified_clean_generation(self.cfg)}
+
     def ensure_tokenizer(self, v):
         """Returns (backend, info). Trains only if no finished artifact with this key exists."""
         d = self.vdir(v)
         norm, pre, algo = self.inst(v)
         done = d / "tokenizer.ok"
+        production = self.cfg.get("production") is True
         if done.exists():
-            return algo.load(d, norm), json.loads(done.read_text())
+            info = self.verified_production_variant(v) if production else json.loads(done.read_text())
+            return algo.load(d, norm), info
+        production_identity = self.production_tokenizer_identity(v) if production else None
         _log(f"== training {self.vname(v)}")
         d.mkdir(parents=True, exist_ok=True)
         wc = self.word_counts(v) if algo.needs_word_counts else None
+        resources = self.res
+        if production and self.cfg.get("hub_access") == "sync" and not self.res.get("checkpoint_dir"):
+            def sync_checkpoint(stage, _round):
+                self.sync.mark(d / ".checkpoints")
+                self.sync.flush(message=f"{self.root.name}: MinGram checkpoint {stage}")
+            resources = {**self.res, "_on_checkpoint": sync_checkpoint}
         ctx = TrainContext(vocab=v["vocab"], specials=self.specials, normalizer=norm, pretokenizer=pre,
-                           out_dir=d, word_counts=wc, shard_paths=self.train_shards, resources=self.res, log=_log)
+                           out_dir=d, word_counts=wc, shard_paths=self.train_shards, resources=resources, log=_log)
         t0 = time.time()
         be, info = algo.train(ctx)
         info = {**info, "train_seconds_total": round(time.time() - t0, 1)}
@@ -203,8 +299,15 @@ class Run:
                  f"algorithms that see all the data")
         info["_artifact_paths"] = sorted(p.relative_to(d).as_posix() for p in d.rglob("*")
                                          if p.is_file() and p.name not in ("variant.json", "metrics.json")
-                                         and not p.name.startswith((".", "proxy_seed"))
+                                         and not any(part.startswith(".") for part in p.relative_to(d).parts)
+                                         and not p.name.startswith("proxy_seed")
                                          and p.suffix not in (".tmp", ".part", ".pyc", ".lock"))
+        if production:
+            package_files = {"ml-mingram.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}
+            if (d / "chat_template.jinja").is_file():
+                package_files.add("chat_template.jinja")
+            info["_production_identity"] = production_identity
+            info["_artifact_identity"] = production_tokenizer_inventory(d, package_files)
         for path, value in ((d / "variant.json", v), (done, info)):
             with atomic_writer(path) as stream:
                 stream.write(json.dumps(value).encode("utf-8"))
@@ -498,6 +601,8 @@ class Run:
     def pin(self, variant_name: str, reason: str) -> dict:
         """Make a DELIBERATE choice the run's `best/` (it need not be the proxy-BPB winner), with the trade-off recorded.
         Only a variant that was trained AND evaluated in this run directory, and is eligible, can be pinned."""
+        if self.cfg.get("production") is True:
+            raise ValueError("Production selection uses the verified configured variant")
         cands = [d for d in self.vroot.iterdir() if d.is_dir() and d.name.rsplit("-", 1)[0] == variant_name and (d / "tokenizer.ok").exists()]
         if not cands:
             have = sorted({d.name.rsplit("-", 1)[0] for d in self.vroot.iterdir() if d.is_dir()})
@@ -527,7 +632,7 @@ class Run:
         best = self.root / "best"
         if best.exists():
             shutil.rmtree(best)
-        shutil.copytree(d, best, ignore=shutil.ignore_patterns("*.ckpt", "*.tmp"))
+        shutil.copytree(d, best, ignore=shutil.ignore_patterns(".checkpoints", "*.ckpt", "*.tmp"))
         sel = {"winner": variant_name, "basis": f"PINNED by decision: {reason}", "pinned": info, "metrics": m,
                "proxy": mine, "provenance": self.provenance_of(v)}
         (best / "SELECTION.json").write_text(json.dumps(sel, indent=2, default=str))
@@ -559,14 +664,20 @@ class Run:
             win = min(elig, key=lambda n: sel.score(results[n]))
             basis = "best intrinsic score among eligible variants (proxy stage not run)"
         v = self.variants[win]
-        best = self.root / "best"
-        if best.exists():
-            shutil.rmtree(best)
-        shutil.copytree(self.vdir(v), best, ignore=shutil.ignore_patterns("*.ckpt", "*.tmp"))
         provenance = self.provenance_of(v)
-        (best / "SELECTION.json").write_text(json.dumps(
-            {"winner": win, "basis": basis, "metrics": results[win], "proxy": proxy.get(win), "provenance": provenance},
-            indent=2, default=str))
+        selection = {"winner": win, "basis": basis, "metrics": results[win],
+                     "proxy": proxy.get(win), "provenance": provenance}
+        if self.cfg.get("production") is True:
+            selection["variant_directory"] = self.vdir(v).relative_to(self.root).as_posix()
+            best = self.root / "production_selection.json"
+            with atomic_writer(best) as stream:
+                stream.write(json.dumps(selection, indent=2, default=str).encode("utf-8"))
+        else:
+            best = self.root / "best"
+            if best.exists():
+                shutil.rmtree(best)
+            shutil.copytree(self.vdir(v), best, ignore=shutil.ignore_patterns(".checkpoints", "*.ckpt", "*.tmp"))
+            (best / "SELECTION.json").write_text(json.dumps(selection, indent=2, default=str))
 
         def fmt(x, nd=3):
             return "-" if x is None else (f"{x:.{nd}f}" if isinstance(x, float) else str(x))
@@ -621,6 +732,8 @@ class Run:
 
 def run(cfg: dict, stage: str = "all") -> str:
     registry.load_plugins(cfg.get("plugins_dir", []))
+    if cfg.get("production") is True and cfg.get("hub_access") == "restore":
+        raise ValueError("Run restore separately with read-only Hub authorization")
     root = Path(cfg["paths"]["runs"]) / cfg["name"]
     pre = Sync(cfg, root, Path(cfg["paths"]["clean"]), log=_log)
     if pre.enabled and pre.restore_on_start:  # fresh session: pull finished work first

@@ -149,3 +149,28 @@ def test_real_flores200_heldout_matches_committed_receipt():
     )
     assert flt.primary_docs_count == 562
     assert flt.primary_canonical_bytes == 803710
+
+
+def test_exact_heldout_receipt_rejects_metadata_only_change(tmp_path):
+    from mltok.lib.heldout import iter_heldout_texts
+    registry.load_plugins()
+    text = "Synthetic held-out text for exact split verification"
+    heldout = tmp_path / "heldout.jsonl"
+    heldout.write_bytes((json.dumps({"split": "dev", "text": text}) + "\n").encode())
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({
+        "schema": "mltok.heldout_receipt.v1", "normalizer": "nfc",
+        "expected_docs": 1, "expected_canonical_bytes": len(text.encode()),
+        "expected_canonical_sha256": hashlib.sha256((text + "\n").encode()).hexdigest(),
+        "file_lf_sha256": hashlib.sha256(heldout.read_bytes()).hexdigest(),
+    }))
+    opts = {"type": "decontaminate", "strict": True, "paths": [str(heldout)],
+            "receipt_path": str(receipt)}
+    assert registry.make("filter", opts).heldout_identity["documents"] == 1
+    heldout.write_bytes(heldout.read_bytes().replace(b'"dev"', b'"devtest"'))
+    assert list(iter_heldout_texts(heldout)) == [text]
+    with pytest.raises(ValueError, match="pinned exact"):
+        registry.make("filter", opts)
+    heldout.write_text('{"text":"  "}', encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        list(iter_heldout_texts(heldout))

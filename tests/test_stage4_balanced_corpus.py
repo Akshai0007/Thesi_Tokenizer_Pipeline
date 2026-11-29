@@ -44,7 +44,7 @@ def test_strict_balance_decimal_mb_target_and_disjoint_train_eval(tmp_path):
     )
     assert stats["cap_bytes_unit"] == "decimal_mb_1e6"
     assert stats["target_train_bytes"] == 100_000
-    assert stats["train_bytes"] >= 100_000
+    assert 97_000 <= stats["train_bytes"] <= 100_000
     assert stats["train_eval_hash_overlap"] == 0
     assert abs(stats["train_share"]["fineweb2"] - 0.4) <= 0.03
     assert abs(stats["train_share"]["sangraha"] - 0.3) <= 0.03

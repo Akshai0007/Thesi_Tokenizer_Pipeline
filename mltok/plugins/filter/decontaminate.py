@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import unicodedata
@@ -11,6 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from mltok.contracts import DocFilter
+from mltok.lib.heldout import iter_heldout_texts, receipt_identity
 from mltok.registry import load_plugins, make, register
 
 _ANCHOR_LEN = 16
@@ -59,31 +59,6 @@ def _has_long_anchor_match(view: str, off: int, anchor: str, h_view: str, min_ch
             return True
         start = h_view.find(anchor, start + 1)
     return False
-
-
-def _iter_heldout_texts(path: Path):
-    opener = gzip.open if path.suffix == ".gz" else open
-    is_jsonl = path.name.endswith((".jsonl", ".jsonl.gz"))
-    with opener(path, "rb") as stream:
-        for line_no, raw_line in enumerate(stream, 1):
-            line = raw_line.decode("utf-8", errors="strict").strip()
-            if not line:
-                continue
-            if is_jsonl:
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"Invalid JSON in held-out file {path} line {line_no}: {exc}") from exc
-                if not isinstance(obj, dict):
-                    raise ValueError(f"Held-out JSONL row {line_no} in {path} must be a JSON object")
-                if "text" not in obj or not isinstance(obj["text"], str):
-                    raise ValueError(f"Held-out JSONL row {line_no} in {path} must contain string field 'text'")
-                text = obj["text"]
-                if not text.strip():
-                    raise ValueError(f"Held-out JSONL row {line_no} in {path} has empty 'text'")
-            else:
-                text = line
-            yield text
 
 
 @register("filter", "decontaminate")
@@ -146,6 +121,15 @@ class DecontaminateFilter(DocFilter):
             if not rpath.is_file():
                 raise FileNotFoundError(f"Held-out decontamination receipt missing: {rpath}")
             receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            if receipt.get("schema") != "mltok.heldout_receipt.v1":
+                raise ValueError("Unknown held-out receipt schema")
+            for key, supplied in (("expected_docs", expected_docs),
+                                  ("expected_canonical_bytes", expected_canonical_bytes),
+                                  ("expected_canonical_sha256", expected_canonical_sha256),
+                                  ("normalizer", canonical_normalizer)):
+                if supplied is not None and supplied != receipt.get(key):
+                    raise ValueError(f"Held-out option conflicts with receipt: {key}")
+        self.heldout_identity = receipt_identity(rpath, self.paths, receipt) if receipt else None
 
         self.expected_docs = int(expected_docs) if expected_docs is not None else (
             int(receipt["expected_docs"]) if receipt.get("expected_docs") is not None else None
@@ -190,6 +174,7 @@ class DecontaminateFilter(DocFilter):
         }
         self.last_drop_reason: str | None = None
 
+        self._match_normalizer = None
         self._load_sources()
 
     def _load_sources(self) -> None:
@@ -201,6 +186,8 @@ class DecontaminateFilter(DocFilter):
             for x in (self.expected_docs, self.expected_canonical_bytes, self.expected_canonical_sha256)
         )
         canon_fn = _canonical_normalizer_fn(self.canonical_normalizer) if need_canon else None
+        if self.heldout_identity is not None:
+            self._match_normalizer = canon_fn
         primary_hasher = hashlib.sha256() if need_canon else None
         primary_docs = 0
         primary_bytes = 0
@@ -213,7 +200,7 @@ class DecontaminateFilter(DocFilter):
                 continue
             self.loaded_files.append(str(path))
             file_docs = 0
-            for text in _iter_heldout_texts(path):
+            for text in iter_heldout_texts(path):
                 if is_primary and need_canon:
                     primary_docs += 1
                     canon = canon_fn(text)
@@ -221,7 +208,7 @@ class DecontaminateFilter(DocFilter):
                     primary_bytes += len(canon.encode("utf-8"))
                     primary_hasher.update(encoded_line)
                 file_docs += 1
-                view = _duplicate_view(text)
+                view = _duplicate_view(self._match_normalizer(text) if self._match_normalizer else text)
                 if len(view) < 8:
                     continue
                 self._exact_hashes.add(hashlib.sha256(view.encode("utf-8")).hexdigest())
@@ -260,7 +247,7 @@ class DecontaminateFilter(DocFilter):
     def match_reason(self, text: str) -> str | None:
         if not self._exact_hashes:
             return None
-        view = _duplicate_view(text)
+        view = _duplicate_view(self._match_normalizer(text) if self._match_normalizer else text)
         if not view:
             return None
         digest = hashlib.sha256(view.encode("utf-8")).hexdigest()

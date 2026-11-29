@@ -2,6 +2,7 @@
 # Override vocab or corpus cap at runtime via:
 #   EXTRA_SETS="components.vocab=64000 split.max_train_mb=2000" bash scripts/run_dgx_main_mingram.sh
 name: dgx_final_mingram_v48k
+production: true
 paths:
   raw: /jupyter/socse.user63/nextgen-work/main-tok/raw
   clean: /jupyter/socse.user63/nextgen-work/main-tok/clean

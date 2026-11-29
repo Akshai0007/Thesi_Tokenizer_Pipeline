@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 os.environ["HF_HUB_DISABLE_XET"] = "1"
@@ -21,8 +21,11 @@ if __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mltok import registry
+from mltok.lib.artifact_paths import relative_path, unlinked_path
+from mltok.lib.atomic import atomic_writer
 from mltok.lib.backends import HFBackend
 from mltok.lib.guarded_hf_tokenizer import GuardedMinGramPreTrainedTokenizer
+from mltok.lib.heldout import FLORES_RECEIPT, iter_heldout_texts
 from mltok.lib.io import data_fingerprint, list_shards
 from mltok.lib.mingram_core import load_mingram_backend, mingram_encoder_identity
 from mltok.lib.mom_backend import SurfaceEncoding
@@ -38,25 +41,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _load_heldout_texts(path: Path) -> list[str]:
-    opener = gzip.open if path.suffix == ".gz" else open
-    is_jsonl = path.name.endswith((".jsonl", ".jsonl.gz"))
-    texts: list[str] = []
-    with opener(path, "rb") as stream:
-        for line_no, raw_line in enumerate(stream, 1):
-            line = raw_line.decode("utf-8", errors="strict").strip()
-            if not line:
-                continue
-            if is_jsonl:
-                obj = json.loads(line)
-                if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
-                    raise ValueError(f"Invalid held-out JSONL row {line_no} in {path}")
-                val = obj["text"]
-            else:
-                val = line
-            if val:
-                texts.append(val)
-    return texts
-
+    return list(iter_heldout_texts(path))
 
 def _discover_artifact_dir(
     config_path: Path | None,
@@ -64,7 +49,7 @@ def _discover_artifact_dir(
     overrides: list[str] | None = None,
 ) -> Path:
     """Resolve the production tokenizer artifact directory deterministically (no newest-mtime guessing)."""
-    if artifact_dir is not None:
+    if artifact_dir is not None and config_path is None:
         return artifact_dir.resolve()
     if config_path is None:
         raise ValueError("Provide either --artifact-dir or --config")
@@ -73,6 +58,15 @@ def _discover_artifact_dir(
 
     registry.load_plugins()
     cfg = load_config(str(config_path), _kv(overrides or []))
+    if cfg.get("production") is True:
+        run = Run(cfg)
+        expected = run.vdir(run.base)
+        run.verified_production_variant(run.base)
+        if artifact_dir is not None and artifact_dir.resolve() != expected.resolve():
+            raise ValueError("Explicit artifact does not match the verified production variant")
+        return expected
+    if artifact_dir is not None:
+        return artifact_dir.resolve()
     run_dir = Path(cfg["paths"]["runs"]) / cfg["name"]
 
     clean_train = list_shards(Path(cfg["paths"]["clean"]) / "train")
@@ -221,6 +215,7 @@ def _evaluate_ood(art_dir: Path, backend, hf_tok, heldout_path: Path) -> dict:
         "heldout_sha256": _sha256_file(heldout_path),
         "docs": len(canon_texts),
         "canonical_bytes": total_bytes,
+        "canonical_sha256": hashlib.sha256("".join(t + "\n" for t in canon_texts).encode("utf-8")).hexdigest(),
         "words": total_words,
         "mingram_ids": mg_total_ids,
         "bytes_per_token": round(total_bytes / max(mg_total_ids, 1), 4),
@@ -412,6 +407,102 @@ def _validate_production_identity(
     return identity_info
 
 
+_REQUIRED_PACKAGE = {"ml-mingram.json", "tokenizer.json", "tokenizer_config.json",
+                     "special_tokens_map.json", "README.md"}
+_PACKAGE_FILES = _REQUIRED_PACKAGE | {"chat_template.jinja", "production_eval_receipt.json"}
+
+
+def _write_json_file(path, value, *, overwrite=False):
+    with atomic_writer(unlinked_path(path), overwrite=overwrite) as stream:
+        stream.write((json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _package_inventory(art_dir, names):
+    result = {}
+    for name in sorted(names):
+        path = unlinked_path(art_dir / relative_path(name))
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing production file: {name}")
+        result[name] = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
+    return result
+
+
+def _verified_manifest(art_dir, manifest, identity_info, heldout_path):
+    files = manifest.get("files")
+    if (manifest.get("schema") != "ml-mingram-production-v2" or type(files) is not dict
+            or not _REQUIRED_PACKAGE.issubset(files) or not files.keys() <= _PACKAGE_FILES):
+        raise ValueError("Incomplete or invalid production manifest")
+    if files != _package_inventory(art_dir, files):
+        raise ValueError("Immutable production artifact integrity check failed")
+    existing_identity = manifest.get("identity")
+    if not isinstance(existing_identity, dict) or any(
+            existing_identity.get(key) != value for key, value in identity_info.items()):
+        raise ValueError("Production artifact identity does not match the manifest")
+    ood = manifest.get("ood_heldout")
+    if (not ood or "production_eval_receipt.json" not in files
+            or json.loads((art_dir / "production_eval_receipt.json").read_bytes()) != ood):
+        raise ValueError("Publication requires a verified held-out evaluation receipt")
+    if heldout_path is None or ood.get("heldout_sha256") != _sha256_file(heldout_path):
+        raise ValueError("Held-out input does not match the production manifest")
+    return files
+
+
+def _publish_verified_package(art_dir, manifest, identity_info, heldout_path, push_hub, hub_prefix):
+    manifest_path = unlinked_path(art_dir / "production_manifest.json")
+    files_meta = _verified_manifest(art_dir, manifest, identity_info, heldout_path)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", push_hub):
+        raise ValueError("Invalid Hub repository ID")
+    prefix = relative_path(hub_prefix.strip("/")).as_posix()
+    manifest_digest = _sha256_file(manifest_path)
+    remote_root = f"{prefix}/{manifest_digest}"
+    from huggingface_hub import CommitOperationAdd, HfApi, get_token
+
+    token = get_token()
+    if not token:
+        raise ValueError("Authenticate with an approved Hugging Face write token before --push-hub")
+    api = HfApi(token=token)
+    leading = {"production_manifest.json": {"size": manifest_path.stat().st_size, "sha256": manifest_digest}}
+    inventory = {f"{remote_root}/{name}": ref for name, ref in {**files_meta, **leading}.items()}
+    try:
+        info = api.repo_info(push_hub, repo_type="model", timeout=20)
+        if info.private is not True or not re.fullmatch(r"[0-9a-f]{40}", info.sha or ""):
+            raise ValueError("Hub destination must be private and pinned")
+        existing = set(api.list_repo_files(push_hub, repo_type="model", revision=info.sha))
+        overlap = existing & inventory.keys()
+        if overlap and overlap != inventory.keys():
+            raise ValueError("Immutable Hub package has conflicting contents")
+        if overlap:
+            revision = info.sha
+        else:
+            ops = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(art_dir / Path(name).name))
+                   for name in inventory]
+            revision = api.create_commit(
+                push_hub, repo_type="model", parent_commit=info.sha, operations=ops,
+                commit_message="Publish verified ML-MinGram tokenizer",
+            ).oid
+        if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
+            raise ValueError("Invalid Hub commit revision")
+        pinned = api.repo_info(push_hub, repo_type="model", revision=revision, timeout=20)
+        if pinned.private is not True or pinned.sha != revision:
+            raise ValueError("Pinned verification revision does not match the private upload")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = unlinked_path(tmp)
+            for remote, ref in inventory.items():
+                local = unlinked_path(api.hf_hub_download(
+                    repo_id=push_hub, filename=remote, repo_type="model", revision=revision,
+                    local_dir=tmp, force_download=True))
+                if (not local.is_relative_to(root) or not local.is_file()
+                        or local.stat().st_size != ref["size"] or _sha256_file(local) != ref["sha256"]):
+                    raise ValueError("Pinned remote file failed size or SHA-256 verification")
+    except Exception:
+        raise RuntimeError("Hugging Face publication or pinned digest verification failed") from None
+    hub_receipt = {"repo": push_hub, "prefix": prefix, "package": remote_root, "revision": revision,
+                   "files_uploaded": 0 if overlap else len(inventory), "verified_paths": inventory}
+    _write_json_file(art_dir / "hub_upload_receipt.json", hub_receipt, overwrite=True)
+    manifest["hub_upload"] = hub_receipt
+    return manifest
+
+
 def verify_and_package(
     *,
     artifact_dir: Path | None = None,
@@ -426,29 +517,49 @@ def verify_and_package(
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
     from tokenizers import Tokenizer
 
+    pinned = None
+    if config_path is not None:
+        from mltok.cli import _kv
+        from mltok.runner import load_config
+        cfg = load_config(str(config_path), _kv(overrides or []))
+        if cfg.get("production") is True:
+            if heldout_path is None:
+                raise ValueError("Production verification requires the pinned FLORES held-out file")
+            registry.load_plugins()
+            flt = registry.make("filter", {"type": "decontaminate", "strict": True,
+                                            "paths": [str(heldout_path)], "receipt_path": str(FLORES_RECEIPT)})
+            pinned = flt.heldout_identity
+            from mltok.runner import verified_clean_generation
+            verified_clean_generation(cfg, required_heldout=pinned)
+    if push_hub and pinned is None:
+        raise ValueError("Publication requires a verified production configuration and pinned FLORES receipt")
     if heldout_path is not None and not heldout_path.is_file():
         raise FileNotFoundError(f"Held-out file not found: {heldout_path}")
 
-    art_dir = _discover_artifact_dir(config_path, artifact_dir, overrides)
-    manifest_path = art_dir / "production_manifest.json"
+    if artifact_dir is not None:
+        artifact_dir = unlinked_path(artifact_dir)
+    art_dir = unlinked_path(_discover_artifact_dir(config_path, artifact_dir, overrides))
+    manifest_path = unlinked_path(art_dir / "production_manifest.json")
+    for name in _PACKAGE_FILES:
+        unlinked_path(art_dir / name)
+    backend = load_mingram_backend(art_dir)
+    identity_info = _validate_production_identity(
+        art_dir, backend, config_path=config_path, overrides=overrides
+    )
+    if pinned:
+        identity_info["heldout_identity"] = pinned
 
+    if manifest_path.is_file() and overwrite_manifest and (
+            pinned or json.loads(manifest_path.read_bytes()).get("schema") != "ml-mingram-production-v2"):
+        raise FileExistsError("Production and historical manifests are immutable")
     if manifest_path.is_file() and not overwrite_manifest:
-        if not push_hub:
+        if not push_hub and not pinned:
             raise FileExistsError(
                 f"Refusing to overwrite existing immutable manifest without --overwrite-manifest: {manifest_path}"
             )
-        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for fname, ref in existing_manifest.get("files", {}).items():
-            fpath = art_dir / fname
-            if not fpath.is_file() or _sha256_file(fpath) != ref["sha256"]:
-                raise ValueError(f"Immutable production artifact integrity check failed for {fname}")
-        manifest = existing_manifest
-        files_meta = existing_manifest.get("files", {})
+        manifest = json.loads(manifest_path.read_bytes())
+        files_meta = _verified_manifest(art_dir, manifest, identity_info, heldout_path)
     else:
-        backend = load_mingram_backend(art_dir)
-        identity_info = _validate_production_identity(
-            art_dir, backend, config_path=config_path, overrides=overrides
-        )
         hf_path = art_dir / "tokenizer.json"
         hf_tok = Tokenizer.from_file(str(hf_path)) if hf_path.is_file() else None
 
@@ -462,26 +573,30 @@ def verify_and_package(
             if not heldout_path.is_file():
                 raise FileNotFoundError(f"Held-out file not found: {heldout_path}")
             ood = _evaluate_ood(art_dir, backend, hf_tok, heldout_path)
+            if pinned:
+                if (ood["docs"], ood["canonical_bytes"], ood["canonical_sha256"]) != (
+                        pinned["documents"], pinned["canonical_bytes"], pinned["canonical_sha256"]):
+                    raise ValueError("Runtime normalization disagrees with the pinned FLORES receipt")
+                receipt = json.loads(FLORES_RECEIPT.read_bytes())
+                approved_raw = {receipt[k] for k in ("file_lf_sha256", "file_crlf_sha256") if k in receipt}
+                if ood["heldout_sha256"] not in approved_raw:
+                    raise ValueError("Held-out file digest changed during evaluation")
+                ood["verified_heldout_identity"] = pinned
             eval_receipt_path = art_dir / "production_eval_receipt.json"
-            eval_receipt_path.write_text(
-                json.dumps(ood, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+            _write_json_file(eval_receipt_path, ood, overwrite=True)
         else:
             ood = None
 
         readme_path = art_dir / "README.md"
         readme_path.write_text(_render_tokenizer_card(art_dir, backend, ood, auto_info), encoding="utf-8")
 
-        files_meta = {}
-        excluded_names = {"production_manifest.json", "hub_upload_receipt.json"}
-        for p in sorted(art_dir.iterdir()):
-            if not p.is_file() or p.name in excluded_names or p.name.startswith(".") or p.suffix in (".pt", ".tmp", ".lock"):
-                continue
-            files_meta[p.name] = {"size": p.stat().st_size, "sha256": _sha256_file(p)}
+        names = _REQUIRED_PACKAGE | ({"chat_template.jinja"} if (art_dir / "chat_template.jinja").is_file() else set())
+        if ood is not None:
+            names.add("production_eval_receipt.json")
+        files_meta = _package_inventory(art_dir, names)
 
         manifest = {
-            "schema": "ml-mingram-production-v1",
+            "schema": "ml-mingram-production-v2",
             "artifact_dir": str(art_dir),
             "vocab_size": backend.vocab_size,
             "occupied_vocab": len(backend._pieces),
@@ -492,69 +607,10 @@ def verify_and_package(
             "ood_heldout": ood,
             "files": files_meta,
         }
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        _write_json_file(manifest_path, manifest, overwrite=overwrite_manifest)
 
     if push_hub:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", push_hub):
-            raise ValueError(f"Invalid Hub repository ID: {push_hub!r}")
-        hub_prefix = hub_prefix.strip("/")
-        from huggingface_hub import CommitOperationAdd, HfApi, get_token
-
-        token = get_token()
-        if not token:
-            raise ValueError("Authenticate with an approved Hugging Face write token before --push-hub")
-        api = HfApi(token=token)
-        info = api.repo_info(push_hub, repo_type="model", timeout=20)
-        if info.private is not True:
-            raise ValueError(f"Refusing to push to non-private Hugging Face repository: {push_hub}")
-        upload_files = [art_dir / name for name in sorted(files_meta)] + [manifest_path]
-        expected_sizes: dict[str, int] = {}
-        ops = []
-        for p in upload_files:
-            remote_path = f"{hub_prefix}/{p.name}" if hub_prefix else p.name
-            expected_sizes[remote_path] = p.stat().st_size
-            ops.append(CommitOperationAdd(path_in_repo=remote_path, path_or_fileobj=str(p)))
-        commit = api.create_commit(
-            push_hub,
-            repo_type="model",
-            parent_commit=info.sha,
-            operations=ops,
-            commit_message=f"Upload verified ML-MinGram production tokenizer ({art_dir.name})",
-        )
-        remote_infos = api.get_paths_info(
-            push_hub,
-            paths=sorted(expected_sizes),
-            revision=commit.oid,
-            repo_type="model",
-        )
-        verified_remote: dict[str, int] = {}
-        for item in remote_infos or []:
-            rpath = getattr(item, "path", None)
-            rsize = getattr(item, "size", None)
-            if rpath is not None and rsize is not None:
-                verified_remote[str(rpath)] = int(rsize)
-        missing_or_mismatch = [
-            f"{rp} (expected={exp}, got={verified_remote.get(rp)!r})"
-            for rp, exp in sorted(expected_sizes.items())
-            if verified_remote.get(rp) != exp
-        ]
-        if missing_or_mismatch:
-            raise RuntimeError(
-                "Hugging Face upload verification failed for paths: " + ", ".join(missing_or_mismatch)
-            )
-        hub_receipt = {
-            "repo": push_hub,
-            "prefix": hub_prefix,
-            "revision": commit.oid,
-            "files_uploaded": len(ops),
-            "verified_paths": verified_remote,
-        }
-        receipt_path = art_dir / "hub_upload_receipt.json"
-        receipt_path.write_text(
-            json.dumps(hub_receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        manifest["hub_upload"] = hub_receipt
+        return _publish_verified_package(art_dir, manifest, identity_info, heldout_path, push_hub, hub_prefix)
 
     return manifest
 

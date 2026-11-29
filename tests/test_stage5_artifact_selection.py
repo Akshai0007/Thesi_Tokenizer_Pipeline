@@ -43,7 +43,9 @@ def test_deterministic_tok_key_discovery_identity_and_immutability(tmp_path):
         encoding="utf-8",
     )
 
-    cfg_path = REPO / "configs/dgx_final_mingram.yaml"
+    cfg_path = tmp_path / "synthetic_config.yaml"
+    template = (REPO / "configs/dgx_final_mingram.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(template.replace("production: true\n", ""), encoding="utf-8")
     overrides = [
         f"paths.raw={json.dumps(str(raw_dir))}",
         f"paths.clean={json.dumps(str(clean_dir))}",
@@ -124,3 +126,55 @@ def test_deterministic_tok_key_discovery_identity_and_immutability(tmp_path):
     tok_ok.unlink()
     with pytest.raises(FileNotFoundError, match="tokenizer.ok"):
         mtv._discover_artifact_dir(cfg_path, None, overrides)
+
+
+def test_verified_production_fit_rejects_tampered_completion(tmp_path, monkeypatch):
+    import hashlib
+    from argparse import Namespace
+    import yaml
+    from mltok import cli
+    from mltok.lib import heldout as heldout_module
+
+    registry.load_plugins()
+    hold = tmp_path / "frozen.jsonl"
+    text = "Short synthetic held-out text"
+    hold.write_bytes((json.dumps({"split": "dev", "text": text}) + "\n").encode())
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({
+        "schema": "mltok.heldout_receipt.v1", "normalizer": "ml_conservative",
+        "expected_docs": 1, "expected_canonical_bytes": len(text),
+        "expected_canonical_sha256": hashlib.sha256((text + "\n").encode()).hexdigest(),
+        "file_lf_sha256": hashlib.sha256(hold.read_bytes()).hexdigest(),
+    }))
+    monkeypatch.setattr(heldout_module, "FLORES_RECEIPT", receipt)
+    monkeypatch.setattr(mtv, "FLORES_RECEIPT", receipt)
+    raw = tmp_path / "raw"
+    cfg = yaml.safe_load((REPO / "configs/dgx_final_mingram.yaml").read_bytes())
+    cfg["paths"] = {k: str(tmp_path / k) for k in ("raw", "clean", "runs")}
+    cfg["sources"] = [{"type": "synthetic", "id": "syn", "docs": 50, "seed": 17}]
+    cfg["filters"] = [{"type": "decontaminate", "strict": True, "receipt_path": str(receipt), "paths": [str(hold)]}]
+    cfg["split"].update(max_train_mb=1, eval_permille=150, weights={"syn": 1})
+    cfg["components"]["vocab"] = 700
+    cfg["resources"].update(workers=1, threads=1, max_word_types=200)
+    cfg["search"]["eval_docs"] = 10
+    config = tmp_path / "production.yaml"
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    args = Namespace(config=str(config), set=[])
+    cli.cmd_ingest(args)
+    cli.cmd_clean(args)
+    runner.run(cfg, "intrinsic")
+    with pytest.raises(ValueError, match="pinned FLORES"):
+        mtv.verify_and_package(config_path=config)
+    run = runner.Run(cfg)
+    art = run.vdir(run.base)
+    manifest = mtv.verify_and_package(config_path=config, heldout_path=hold)
+    assert manifest["identity"]["heldout_identity"]["documents"] == 1
+    assert not (run.root / "best").exists()
+    clean_receipt = Path(cfg["paths"]["clean"]) / "clean_stats.json"
+    previous = clean_receipt.read_bytes()
+    cli.cmd_clean(args)
+    assert clean_receipt.read_bytes() == previous
+    with (art / "tokenizer_config.json").open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError, match="tokenizer identity"):
+        mtv._discover_artifact_dir(config, None)

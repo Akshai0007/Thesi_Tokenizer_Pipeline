@@ -44,9 +44,9 @@ fi
 
 SET_ITEMS=()
 if [[ "$ENABLE_HF_SYNC" == "1" ]]; then
-    SET_ITEMS+=("store={\"type\":\"hf_hub\",\"repo\":\"${HF_REPO}\",\"private\":true,\"prefix\":\"${HUB_PREFIX}\"}" "sync.enabled=true")
+    SET_ITEMS+=("store={\"type\":\"hf_hub\",\"repo\":\"${HF_REPO}\",\"private\":true,\"read_only\":false,\"prefix\":\"${HUB_PREFIX}\"}" "sync.enabled=true" "sync.restore=false" "hub_access=sync")
 else
-    SET_ITEMS+=("store={\"type\":\"none\"}" "sync.enabled=false")
+    SET_ITEMS+=("store={\"type\":\"none\"}" "sync.enabled=false" "hub_access=disabled")
 fi
 
 if [[ -n "$STAGE_MB" ]]; then
@@ -76,9 +76,14 @@ fi
 EXTRA_ARR=()
 if [[ -n "${EXTRA_SETS:-}" ]]; then
     read -r -a EXTRA_ARR <<< "$EXTRA_SETS"
-    if [[ ${#EXTRA_ARR[@]} -gt 0 ]]; then
-        SET_ITEMS+=("${EXTRA_ARR[@]}")
-    fi
+    for item in "${EXTRA_ARR[@]}"; do
+        case "${item%%=*}" in
+            store|store.*|sync|sync.*|hub_access|production)
+                echo "ERROR: EXTRA_SETS cannot override Hub authorization or production policy." >&2
+                exit 1 ;;
+        esac
+    done
+    SET_ITEMS+=("${EXTRA_ARR[@]}")
 fi
 
 SET_ARGS=()
@@ -120,7 +125,10 @@ fi
 if [[ "$ENABLE_HF_RESTORE" == "1" ]]; then
     echo ""
     echo "=== 2a. Restore Read-Only Checkpoints From Private HF Store ($HF_REPO) ==="
-    RESTORE_SETS=("store={\"type\":\"hf_hub\",\"repo\":\"${HF_REPO}\",\"private\":true,\"read_only\":true,\"prefix\":\"${HUB_PREFIX}\"}" "sync.enabled=true")
+    RESTORE_SETS=("store={\"type\":\"hf_hub\",\"repo\":\"${HF_REPO}\",\"private\":true,\"read_only\":true,\"prefix\":\"${HUB_PREFIX}\"}" "sync.enabled=true" "hub_access=restore")
+    if [[ -n "${FILTERS_OVERRIDE:-}" ]]; then
+        RESTORE_SETS+=("$FILTERS_OVERRIDE")
+    fi
     if [[ ${#EXTRA_ARR[@]} -gt 0 ]]; then
         RESTORE_SETS+=("${EXTRA_ARR[@]}")
     fi

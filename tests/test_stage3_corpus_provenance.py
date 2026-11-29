@@ -155,3 +155,39 @@ def test_ingest_sources_strict_vs_legacy_and_manifest_receipt(tmp_path, monkeypa
     assert out_reused == out_ok
     with gzip.open(out_ok[0], "rt", encoding="utf-8") as f:
         assert len(f.readlines()) == 1
+
+
+def test_strict_source_resume_refuses_stale_and_modified_raw(tmp_path, monkeypatch):
+    from mltok import ingest
+    registry.load_plugins()
+    source = {"type": "hf_stream", "id": "test", "hf": "example/mock", "revision": "a" * 40}
+    raw = tmp_path / "raw"
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(
+        load_dataset=lambda *a, **kw: iter([{"text": "synthetic raw record"}])))
+    original = ingest.os.link
+
+    def interrupted_link(a, b):
+        if Path(b).name == "test.jsonl.gz":
+            raise OSError("simulated interruption during publish")
+        return original(a, b)
+
+    with monkeypatch.context() as m:
+        m.setattr(ingest.os, "link", interrupted_link)
+        with pytest.raises(RuntimeError, match="FAILED"):
+            ingest_sources([source], raw, strict_sources=True)
+    assert (raw / "test.receipt.json").is_file()
+    assert not (raw / "test.jsonl.gz").exists()
+    result = ingest.verified_raw_sources([source], raw)
+    assert len(result) == 1 and Path(result[0]).is_file()
+    with pytest.raises(ValueError, match="incompatible"):
+        ingest.verified_raw_sources([{**source, "revision": "b" * 40}], raw)
+    with pytest.raises(ValueError, match="immutable commit"):
+        ingest.verified_raw_sources([{**source, "revision": "main"}], raw)
+    Path(result[0]).write_bytes(b"tampered test fixture")
+    with pytest.raises(ValueError, match="verification"):
+        ingest.verified_raw_sources([source], raw)
+    orphan = tmp_path / "orphan"
+    orphan.mkdir()
+    (orphan / "test.jsonl.gz").write_bytes(b"synthetic unreconciled file")
+    with pytest.raises(ValueError, match="no verified completion receipt"):
+        ingest_sources([source], orphan, strict_sources=True)

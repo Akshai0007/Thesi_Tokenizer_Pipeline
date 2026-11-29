@@ -7,6 +7,7 @@ import platform
 import sys
 from pathlib import Path
 
+from . import registry
 from .runner import _log, load_config
 
 
@@ -53,7 +54,7 @@ def cmd_ingest(a):
 
 
 def cmd_clean(a):
-    from .ingest import clean_corpus
+    from .ingest import clean_corpus, verified_raw_sources
     from .lib.io import list_shards
     from .snapshots import pending_restore_path
 
@@ -62,10 +63,32 @@ def cmd_clean(a):
     sy = _sync(cfg)
     if pending_restore_path(sy.root).exists():
         raise SystemExit("Finish the interrupted snapshot restore before cleaning")
-    paths = list_shards(cfg["paths"]["raw"])
+    strict = cfg.get("ingest", {}).get("strict_sources", cfg.get("strict_sources", False))
+    if type(strict) is not bool:
+        raise ValueError("strict_sources must be a boolean")
+    paths = (verified_raw_sources(cfg["sources"], cfg["paths"]["raw"])
+             if strict else list_shards(cfg["paths"]["raw"]))
     if not paths:
         raise SystemExit(f"no raw files under {cfg['paths']['raw']} - run `mltok ingest` first")
-    clean_corpus(paths, cfg["paths"]["clean"], cfg.get("filters", []), log=_log, **cfg.get("split", {}))
+    extra = ({"canonical_normalizer": cfg["components"]["normalizer"], "preserve_existing": True}
+             if cfg.get("production") is True else {})
+    if extra:
+        from .lib.io import data_fingerprint
+        from .snapshots import identity
+        extra["raw_identity"] = {
+            "sha256": data_fingerprint(paths), "sources": identity(cfg["sources"]),
+            "split": identity(cfg["split"]), "filters": identity(cfg["filters"]),
+        }
+    existing = Path(cfg["paths"]["clean"]) / "clean_stats.json"
+    if extra and existing.is_file():
+        from .runner import verified_clean_generation
+        verified_clean_generation(cfg)
+        if json.loads(existing.read_bytes()).get("raw_identity") != extra["raw_identity"]:
+            raise ValueError("Existing clean generation was built from different raw sources")
+        _log("Verified and reused the existing immutable clean generation.")
+        return
+    clean_corpus(paths, cfg["paths"]["clean"], cfg.get("filters", []), log=_log,
+                 **cfg.get("split", {}), **extra)
     if sy.enabled and sy.include_data:
         if not sy.push_tree(cfg["paths"]["clean"], message="cleaned data") and sy.snapshot is not None:
             _log("Cleaned data is available locally. Remote snapshot was not verified.")
@@ -79,6 +102,11 @@ def _sync(cfg):
 
 def cmd_restore(a):
     cfg = load_config(a.config, _kv(a.set))
+    store = registry.spec_of(cfg.get("store", "none"))
+    if store["type"] == "hf_hub":
+        if store.get("read_only") is False or cfg.get("hub_access") == "sync":
+            raise SystemExit("Restore requires a read-only Hub configuration")
+        cfg["store"] = {**store, "read_only": True}
     _plugins(cfg)
     sy = _sync(cfg)
     if not sy.enabled:
@@ -135,6 +163,11 @@ def cmd_store_check(a):
         print("[FAIL] no store configured (store: none)")
         sys.exit(1)
     try:
+        if sy.snapshot is not None and not getattr(a, "write_check", False):
+            revision = sy.store.revision()
+            sy.store.list_at(revision)
+            print("[PASS] store revision is readable")
+            return
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "ping.txt"
             payload = "mltok verified store health check v1" if sy.snapshot is not None else f"mltok store check {time.time()}"
@@ -328,7 +361,8 @@ def main(argv=None):
     s = add("restore", cmd_restore)
     s.add_argument("--snapshot", help="Restore this verified snapshot ID")
     s.add_argument("--what", default="run", choices=["run", "data", "all"])
-    add("store-check", cmd_store_check)
+    s = add("store-check", cmd_store_check)
+    s.add_argument("--write-check", action="store_true", help="Explicitly authorize a canary write")
     s = add("push", cmd_push)
     s.add_argument("--data", action="store_true", help="also push the cleaned data shards")
     s = add("snapshot-cleanup-plan", cmd_snapshot_cleanup_plan)
