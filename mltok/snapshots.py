@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from .lib.artifact_paths import relative_path, unlinked_path
+from .lib.artifact_paths import extended_path, relative_path, unlinked_path
 from .lib.atomic import atomic_writer
 from .lib.io import is_shard
 
@@ -51,10 +51,16 @@ def _write(path, value):
         stream.write(canonical(value))
 
 
+def _mingram_checkpoint(path):
+    return (len(path.parts) == 4 and path.parts[0] == "variants"
+            and not path.parts[1].startswith(".") and path.parts[2] == ".checkpoints"
+            and re.fullmatch(r"[0-9]{12}\.json", path.name) is not None)
+
+
 def _relative(value):
     try:
         p = relative_path(value)
-        if any(part.startswith(".") for part in p.parts):
+        if any(part.startswith(".") for part in p.parts) and not _mingram_checkpoint(p):
             raise ValueError
         return p
     except (TypeError, ValueError):
@@ -119,6 +125,8 @@ class Snapshots:
             "sources", "filters", "split", "components", "search", "resources", "specials",
             "metrics", "selector", "baselines", "proxy", "plugins_dir",
         ) if k in cfg}
+        if cfg.get("production") is True:
+            relevant.update(production=True, ingest=cfg.get("ingest"))
         self.config = identity(relevant)
         self.prefix = f"snapshots/v1/experiments/{identity(self.experiment)}"
         local = run.parent / ".mltok-snapshots"
@@ -145,7 +153,10 @@ class Snapshots:
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
-            if any(part.startswith(".") for part in rel.parts):
+            checkpoint = scope == "run" and _mingram_checkpoint(rel)
+            if checkpoint and not include_ckpt:
+                continue
+            if any(part.startswith(".") for part in rel.parts) and not checkpoint:
                 continue
             if path.suffix in (".tmp", ".part", ".pyc", ".lock"):
                 continue
@@ -154,7 +165,7 @@ class Snapshots:
             if scope == "run" and rel.parts[0] == "best" and not (root / "best" / "SELECTION.json").is_file():
                 continue
             if scope == "run" and rel.parts[0] == "variants" and len(rel.parts) > 2:
-                if not (root / "variants" / rel.parts[1] / "tokenizer.ok").is_file():
+                if not checkpoint and not (root / "variants" / rel.parts[1] / "tokenizer.ok").is_file():
                     continue
             if not include_cache and rel.parts[0] == "cache":
                 continue
@@ -187,7 +198,8 @@ class Snapshots:
         if not self.receipt.exists():
             return
         saved = json.loads(_safe(self.receipt).read_bytes())
-        if (saved["root"] == str(self.roots["run"].resolve()) and saved["dataset"] is not None
+        if (extended_path(saved["root"]).resolve() == extended_path(self.roots["run"]).resolve()
+                and saved["dataset"] is not None
                 and saved["dataset"] != self._dataset()):
             raise SnapshotError("Local cleaned corpus does not match the restored run. Restore the matching corpus or use a fresh run.")
 
@@ -215,7 +227,8 @@ class Snapshots:
             for item in body["files"]:
                 scope, p = item["scope"], _relative(item["path"])
                 key = scope, p.as_posix().casefold()
-                if (scope not in ("run", "data") or key in seen or type(item["size"]) is not int
+                if (scope not in ("run", "data") or (_mingram_checkpoint(p) and scope != "run")
+                        or key in seen or type(item["size"]) is not int
                         or item["size"] < 0 or not _DIGEST.fullmatch(item["sha256"])):
                     raise SnapshotError("Invalid snapshot inventory")
                 seen.add(key)
@@ -364,7 +377,9 @@ class Snapshots:
                     raise DestinationConflict("Run and data restore destinations must be separate")
             pending_path = _safe(self.pending)
             pending = json.loads(pending_path.read_bytes()) if pending_path.exists() else None
-            if pending and (roots != pending["roots"] or (snapshot and snapshot != pending["id"])):
+            if pending and ({k: extended_path(v) for k, v in pending["roots"].items()}
+                            != {k: extended_path(v) for k, v in roots.items()}
+                            or (snapshot and snapshot != pending["id"])):
                 raise SnapshotError("Finish the interrupted restore with the same scope and snapshot")
             selected = pending["id"] if pending else snapshot
             existing_dataset = self._dataset() if "data" not in scopes else None
@@ -403,7 +418,7 @@ class Snapshots:
                 root = _safe(self.roots[scope])
                 root.parent.mkdir(parents=True, exist_ok=True)
                 staging[scope] = Path(stack.enter_context(tempfile.TemporaryDirectory(
-                    prefix=".mltok-stage-", dir=root.parent))) / "snapshot"
+                    prefix=".mltok-stage-", dir=extended_path(root.parent)))) / "snapshot"
                 staging[scope].mkdir()
             for item in items:
                 dest = staging[item["scope"]] / _relative(item["path"])

@@ -27,3 +27,12 @@ def unlinked_path(path):
                 getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ValueError("Artifact path contains a symlink or reparse point")
     return absolute
+
+
+def extended_path(path):
+    """Use Win32 extended-length syntax for local filesystem operations."""
+    root = Path(path).absolute()
+    if os.name != "nt" or str(root).startswith("\\\\?\\"):
+        return root
+    name = str(root)
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)

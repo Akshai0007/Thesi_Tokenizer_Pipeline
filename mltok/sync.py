@@ -76,7 +76,16 @@ class Sync:
         return None
 
     def _is_ckpt(self, p: Path) -> bool:
-        return p.name.endswith(".ckpt")
+        from .snapshots import _mingram_checkpoint
+
+        if p.name.endswith(".ckpt"):
+            return True
+        if p.parent.name != ".checkpoints":
+            return False
+        remote = self.remote_for(p)
+        prefix = f"runs/{self.name}/"
+        return (remote is not None and remote.startswith(prefix)
+                and _mingram_checkpoint(Path(remote.removeprefix(prefix))))
 
     # ------------------------------------------------------------------ marking
     def mark(self, path) -> None:
@@ -90,7 +99,7 @@ class Sync:
 
     def _mark_files(self, files) -> None:
         for f in files:
-            if f.name.endswith(_SKIP_SUFFIX):
+            if f.name.endswith(_SKIP_SUFFIX) or (f.parent.name == ".checkpoints" and f.name == "index.json"):
                 continue
             rel = self.remote_for(f)
             if rel is None:

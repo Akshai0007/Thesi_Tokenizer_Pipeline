@@ -214,3 +214,77 @@ def test_checkpoint_manager_corruption_fallback_and_compat_check(tmp_path):
     wrong_mgr = CheckpointManager(ckpt_dir, compat_key="key_v2", keep_generations=2)
     with pytest.raises(CheckpointCompatibilityError, match="compatibility key mismatch"):
         wrong_mgr.load_latest()
+
+
+def test_checkpoint_legacy_index_and_concurrent_writers(tmp_path):
+    import json
+    from mltok.lib.mingram_checkpoint import CHECKPOINT_SCHEMA
+
+    root = tmp_path / "ckpts"
+    old = CheckpointManager(root, compat_key="run")
+    legacy = root / "ckpt_000001_old.bin"
+    legacy.write_bytes(b"legacy fixture")
+    with pytest.raises(CheckpointCompatibilityError, match="Legacy pickle"):
+        old.load_latest()
+    assert legacy.read_bytes() == b"legacy fixture"
+
+    safe = CheckpointManager(tmp_path / "safe", compat_key="run", keep_generations=1)
+    first = safe.save("alphabet", {"count": 1})
+    writer = CheckpointManager(safe.dir, compat_key="run")
+    index = safe.dir / "index.json"
+    previous = index.read_bytes()
+    second = safe.save("seed_bpe", {"count": 2})
+    index.write_bytes(previous)
+    assert CheckpointManager(safe.dir, compat_key="run").load_latest() == ("seed_bpe", {"count": 2})
+    with pytest.raises(CheckpointCompatibilityError, match="Another writer"):
+        writer.save("seed_bpe", {"count": 3})
+
+    neighbor = tmp_path / "neighbor"
+    neighbor.write_text("retain")
+    index.write_text(json.dumps({"schema": CHECKPOINT_SCHEMA, "generations": [
+        {"generation": 1, "file": "../neighbor"}
+    ]}))
+    safe.save("unigram_final", {"count": 3})
+    assert first.is_file() and second.is_file()
+    assert neighbor.read_text() == "retain"
+
+
+def test_snapshot_inventory_can_restore_unfinished_safe_mingram_generation(tmp_path):
+    from mltok.snapshots import Snapshots
+
+    run = tmp_path / "run"
+    checkpoint = run / "variants" / "variant-key" / ".checkpoints"
+    manager = CheckpointManager(checkpoint, compat_key="verified")
+    generation = manager.save("seed_bpe", {"values": [1, 2, 3]})
+    (checkpoint / "ckpt_000001_old.bin").write_bytes(b"legacy")
+    snaps = Snapshots({}, None, run, None, lambda *_: None)
+    inventory = snaps._inventory("run")
+    assert set(inventory) == {f"variants/variant-key/.checkpoints/{generation.name}"}
+    assert not snaps._inventory("run", include_ckpt=False)
+
+
+def test_checkpoint_rejects_changed_normalization_before_recovery(tmp_path):
+    registry.load_plugins()
+    pre = registry.make("pretokenizer", "lossless_word_prefix")
+    shards = _make_shards(tmp_path)
+    out = tmp_path / "same-output"
+    out.mkdir()
+    algo = registry.make("algorithm", "ml_mingram")
+
+    def stop(stage, _round):
+        if stage == "corpus_counts":
+            raise KeyboardInterrupt
+
+    def context(chillu):
+        norm = registry.make("normalizer", {"type": "ml_conservative", "terminal_chillu": chillu})
+        return TrainContext(vocab=600, specials=DEFAULT_SPECIALS, normalizer=norm, pretokenizer=pre,
+                            out_dir=out, word_counts=None, shard_paths=shards,
+                            resources={"_on_checkpoint": stop})
+
+    with pytest.raises(KeyboardInterrupt):
+        algo.train(context(True))
+    path = next((out / ".checkpoints").glob("0*.json"))
+    original = path.read_bytes()
+    with pytest.raises(CheckpointCompatibilityError, match="compatibility key mismatch"):
+        algo.train(context(False))
+    assert path.read_bytes() == original

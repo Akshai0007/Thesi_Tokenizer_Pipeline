@@ -2,16 +2,21 @@
 
 import json
 from collections import Counter
+from dataclasses import replace
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
 from mltok.contracts import Algorithm
+from mltok.lib.artifact_paths import extended_path
 from mltok.lib.bpe_core import CONFIDENCE_SCALE
 from mltok.lib.hybrid_units_v2 import select_alphabet_v2
 from mltok.lib.io import data_fingerprint, iter_docs
 from mltok.lib.mingram_checkpoint import (
+    CHECKPOINT_SCHEMA,
     CheckpointManager,
     train_mingram_unigram_resumable,
+    validate_mingram_state,
 )
 from mltok.lib.mingram_core import (
     MinGramBackend,
@@ -32,7 +37,7 @@ from mltok.lib.orthographic_guard import guarded_examples
 from mltok.lib.orthographic_units import merge_domains
 from mltok.lib.picky_training import fit
 from mltok.lib.uniform_prefix import ESC, SP, encode_transport
-from mltok.registry import keyhash, register
+from mltok.registry import fingerprint, keyhash, register
 
 
 @register("algorithm", "ml_mingram")
@@ -112,6 +117,7 @@ class MLMinGram(Algorithm):
                 "orthographic_guard.py",
                 "picky_training.py",
                 "io.py",
+                "mingram_checkpoint.py",
             ),
         }
 
@@ -121,6 +127,7 @@ class MLMinGram(Algorithm):
         return bool(self.uniform_prefix)
 
     def train(self, ctx):
+        ctx = replace(ctx, out_dir=extended_path(ctx.out_dir))
         native = preprocessing(ctx.normalizer, ctx.pretokenizer)
         use_uniform = self._use_uniform_prefix(ctx.pretokenizer)
 
@@ -146,7 +153,12 @@ class MLMinGram(Algorithm):
         on_ckpt = ctx.resources.get("_on_checkpoint")
         if enable_ckpt:
             compat_key = keyhash(
+                CHECKPOINT_SCHEMA,
                 data_fp,
+                fingerprint("normalizer", {"type": ctx.normalizer.name, **ctx.normalizer.params}),
+                fingerprint("pretokenizer", {"type": ctx.pretokenizer.name, **ctx.pretokenizer.params})
+                if ctx.pretokenizer is not None else None,
+                self.fingerprint_dependencies(),
                 ctx.vocab,
                 list(ctx.specials),
                 use_uniform,
@@ -161,10 +173,14 @@ class MLMinGram(Algorithm):
                 self.em_iters,
                 self.final_em_iters,
                 self.filter_malayalam_dangling,
-                mingram_encoder_identity(),
+                self.hybrid_min_count,
+                self.atom_cap,
             )
             keep_gens = int(ctx.resources.get("checkpoint_keep", 2))
-            ckpt_mgr = CheckpointManager(ckpt_dir, compat_key=compat_key, keep_generations=keep_gens)
+            ckpt_mgr = CheckpointManager(
+                ckpt_dir, compat_key=compat_key, keep_generations=keep_gens,
+                validate=partial(validate_mingram_state, seed_budget=seed_budget, forced=extra_forced),
+            )
             loaded = ckpt_mgr.load_latest()
             if loaded is not None:
                 state_stage, state_payload = loaded
@@ -262,7 +278,7 @@ class MLMinGram(Algorithm):
                 filter_malayalam_dangling=self.filter_malayalam_dangling,
                 akshara_guard_milli=self.akshara_guard_milli,
                 checkpoint_mgr=ckpt_mgr,
-                initial_state=(state_stage, state_payload) if state_stage else None,
+                initial_state=(state_stage or "seed_bpe", state_payload),
                 on_checkpoint=on_ckpt,
             )
         else:

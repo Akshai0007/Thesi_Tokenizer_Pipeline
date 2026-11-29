@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import pickle
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from .artifact_paths import extended_path, unlinked_path
 from .atomic import atomic_writer
 from .mingram_core import (
     _em_step,
@@ -20,146 +21,193 @@ from .mingram_core import (
     viterbi_segment,
 )
 
-CHECKPOINT_SCHEMA = "mltok.mingram_ckpt.v1"
+CHECKPOINT_SCHEMA = "mltok.mingram_ckpt.v2"
+_GENERATION = re.compile(r"([0-9]{12})\.json")
+_STAGE = re.compile(r"[a-z0-9_]{1,40}")
 
 
 class CheckpointCompatibilityError(ValueError):
-    """Raised when an existing checkpoint belongs to an incompatible run/config."""
+    """An existing checkpoint cannot safely restore this experiment."""
+
+
+def _json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def _unique_object(fields):
+    result = {}
+    for key, value in fields:
+        if key in result:
+            raise ValueError("Duplicate checkpoint field")
+        result[key] = value
+    return result
 
 
 class CheckpointManager:
-    """Atomic, SHA-256 verified, generation-retained checkpoint store."""
+    """Immutable generations with a disposable advisory index.
 
-    def __init__(
-        self,
-        directory: Path | str,
-        *,
-        compat_key: str,
-        keep_generations: int = 2,
-    ) -> None:
-        if keep_generations < 1:
-            raise ValueError("keep_generations must be >= 1")
-        self.dir = Path(directory)
-        self.compat_key = str(compat_key)
-        self.keep_generations = int(keep_generations)
+    Checkpoint retirement is deliberately external to training, after backup verification.
+    A writer must observe the previous generation before it may create the next one.
+    """
+
+    def __init__(self, directory: Path | str, *, compat_key: str,
+                 keep_generations: int = 2, validate=None) -> None:
+        if type(keep_generations) is not int or keep_generations < 1:
+            raise ValueError("keep_generations must be a positive integer")
+        if ".." in Path(directory).parts:
+            raise ValueError("Checkpoint directory must not contain traversal")
+        self.dir = unlinked_path(extended_path(directory))
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.compat_key = str(compat_key)
+        self.keep_generations = keep_generations
+        self.validate = validate
         self._index_path = self.dir / "index.json"
-        self._generation = self._scan_max_generation()
+        self._generation = max(self._generations(), default=0)
+        self._checked_existing = False
 
-    def _scan_max_generation(self) -> int:
-        max_gen = 0
-        if self._index_path.is_file():
-            try:
-                data = json.loads(self._index_path.read_text(encoding="utf-8"))
-                max_gen = max(max_gen, int(data.get("latest_generation", 0)))
-            except Exception:
-                pass
-        for p in self.dir.glob("ckpt_*.bin"):
-            stem_parts = p.stem.split("_", 2)
-            if len(stem_parts) >= 2 and stem_parts[1].isdigit():
-                max_gen = max(max_gen, int(stem_parts[1]))
-        return max_gen
+    def _generations(self):
+        unlinked_path(self.dir)
+        result = {}
+        for path in self.dir.iterdir():
+            match = _GENERATION.fullmatch(path.name)
+            if match:
+                unlinked_path(path)
+                if not path.is_file():
+                    raise CheckpointCompatibilityError("A generation is not a regular file")
+                result[int(match[1])] = path
+        return result
+
+    def _check_index(self):
+        # The index is never used to open or remove a generation. A crashed or
+        # malformed index must not hide an already committed generation.
+        unlinked_path(self._index_path)
+        if not self._index_path.is_file():
+            return
+        try:
+            index = json.loads(self._index_path.read_bytes(), object_pairs_hook=_unique_object)
+            entries = index["generations"]
+            if index["schema"] != CHECKPOINT_SCHEMA or not isinstance(entries, list):
+                return
+            for item in entries:
+                gen = item["generation"]
+                if (type(gen) is not int or gen < 1
+                        or item["file"] != f"{gen:012d}.json"):
+                    return
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return
 
     def save(self, stage: str, payload: dict[str, Any]) -> Path:
-        self._generation += 1
-        gen = self._generation
-        safe_stage = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in stage)
-        ckpt_path = self.dir / f"ckpt_{gen:06d}_{safe_stage}.bin"
-        raw_payload = pickle.dumps(payload, protocol=4)
-        payload_sha = hashlib.sha256(raw_payload).hexdigest()
-        envelope = {
-            "schema": CHECKPOINT_SCHEMA,
-            "compat_key": self.compat_key,
-            "generation": gen,
-            "stage": stage,
-            "payload_sha256": payload_sha,
-            "payload": raw_payload,
-        }
-        with atomic_writer(ckpt_path, overwrite=True) as stream:
-            stream.write(pickle.dumps(envelope, protocol=4))
-
-        meta = self._read_index()
-        entries = list(meta.get("generations", []))
-        entries.append(
-            {
-                "generation": gen,
-                "stage": stage,
-                "file": ckpt_path.name,
-                "payload_sha256": payload_sha,
-            }
-        )
-        # Keep only the latest N generation files on disk AFTER the new one is durable
-        to_prune = entries[: -self.keep_generations] if len(entries) > self.keep_generations else []
-        retained = entries[-self.keep_generations :]
-        index_doc = {
-            "schema": CHECKPOINT_SCHEMA,
-            "compat_key": self.compat_key,
-            "latest_generation": gen,
-            "generations": retained,
-        }
-        with atomic_writer(self._index_path, overwrite=True) as stream:
-            stream.write((json.dumps(index_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-        for old in to_prune:
-            (self.dir / old["file"]).unlink(missing_ok=True)
+        if not isinstance(stage, str) or not _STAGE.fullmatch(stage) or type(payload) is not dict:
+            raise ValueError("Invalid checkpoint stage or payload")
+        if not self._checked_existing:
+            self.load_latest()
+        generations = self._generations()
+        if max(generations, default=0) != self._generation:
+            raise CheckpointCompatibilityError("Another writer advanced the checkpoint directory")
+        self._check_index()
+        if self.validate is not None:
+            self.validate(stage, payload)
+        gen = self._generation + 1
+        ckpt_path = unlinked_path(self.dir / f"{gen:012d}.json")
+        record = {"schema": CHECKPOINT_SCHEMA, "compat_key": self.compat_key,
+                  "generation": gen, "stage": stage, "payload": payload}
+        envelope = {"record": record, "sha256": hashlib.sha256(_json_bytes(record)).hexdigest()}
+        with atomic_writer(ckpt_path, overwrite=False) as stream:
+            stream.write(_json_bytes(envelope))
+        self._generation = gen
+        generations[gen] = ckpt_path
+        retained = sorted(generations)[-self.keep_generations:]
+        index = {"schema": CHECKPOINT_SCHEMA, "generations": [
+            {"generation": number, "file": generations[number].name} for number in retained
+        ]}
+        with atomic_writer(self._index_path) as stream:
+            stream.write(_json_bytes(index))
         return ckpt_path
 
-    def _read_index(self) -> dict[str, Any]:
-        if not self._index_path.is_file():
-            return {}
-        try:
-            data = json.loads(self._index_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    def _candidate_paths(self) -> list[Path]:
-        candidates: list[Path] = []
-        meta = self._read_index()
-        if meta:
-            if meta.get("compat_key") and meta["compat_key"] != self.compat_key:
-                raise CheckpointCompatibilityError(
-                    f"Checkpoint compatibility key mismatch: expected {self.compat_key}, found {meta['compat_key']}"
-                )
-            for item in reversed(meta.get("generations", [])):
-                p = self.dir / str(item.get("file", ""))
-                if p.is_file():
-                    candidates.append(p)
-        # Also include on-disk ckpt_*.bin files sorted descending in case index.json lagged behind
-        seen = {p.name for p in candidates}
-        disk_files = sorted(self.dir.glob("ckpt_*.bin"), reverse=True)
-        for p in disk_files:
-            if p.name not in seen:
-                candidates.append(p)
-        return candidates
-
     def load_latest(self) -> tuple[str, dict[str, Any]] | None:
-        """Load the newest SHA-256-verified checkpoint matching `compat_key`, falling back to prior generation."""
-        candidates = self._candidate_paths()
-        if not candidates:
-            return None
-        for p in candidates:
+        self._check_index()
+        candidates = self._generations()
+        for gen, path in sorted(candidates.items(), reverse=True):
             try:
-                envelope = pickle.loads(p.read_bytes())
-                if not isinstance(envelope, dict) or envelope.get("schema") != CHECKPOINT_SCHEMA:
+                envelope = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
+                if type(envelope) is not dict or set(envelope) != {"record", "sha256"}:
                     continue
-                if envelope.get("compat_key") != self.compat_key:
-                    raise CheckpointCompatibilityError(
-                        f"Checkpoint compatibility key mismatch in {p.name}: expected {self.compat_key}, found {envelope.get('compat_key')}"
-                    )
-                raw_payload = envelope.get("payload")
-                if not isinstance(raw_payload, (bytes, bytearray)):
+                record = envelope["record"]
+                if (type(record) is not dict or set(record) != {
+                    "schema", "compat_key", "generation", "stage", "payload"
+                } or record["schema"] != CHECKPOINT_SCHEMA or type(record["generation"]) is not int
+                    or record["generation"] != gen or not isinstance(record["stage"], str)
+                    or not _STAGE.fullmatch(record["stage"]) or type(record["payload"]) is not dict
+                    or hashlib.sha256(_json_bytes(record)).hexdigest() != envelope["sha256"]):
                     continue
-                if hashlib.sha256(raw_payload).hexdigest() != envelope.get("payload_sha256"):
-                    continue
-                payload = pickle.loads(raw_payload)
-                if not isinstance(payload, dict):
-                    continue
-                return str(envelope["stage"]), payload
+                if record["compat_key"] != self.compat_key:
+                    raise CheckpointCompatibilityError("Checkpoint compatibility key mismatch")
+                if self.validate is not None:
+                    self.validate(record["stage"], record["payload"])
             except CheckpointCompatibilityError:
                 raise
-            except Exception:
+            except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
                 continue
+            self._checked_existing = True
+            return record["stage"], record["payload"]
+        if candidates:
+            raise CheckpointCompatibilityError("No valid checkpoint generation remains")
+        if any(self.dir.glob("ckpt_*.bin")):
+            raise CheckpointCompatibilityError("Legacy pickle checkpoints are preserved and require trusted offline migration")
+        self._checked_existing = True
         return None
+
+
+def validate_mingram_state(stage, payload, *, seed_budget, forced=()):
+    """Validate stage completeness and the dimensions consumed by the MinGram trainer."""
+    stages = ("corpus_counts", "alphabet", "seed_bpe", "unigram_em_init",
+              "unigram_prune_round", "unigram_final")
+    if stage not in stages:
+        raise ValueError("Unknown MinGram checkpoint stage")
+    rank = stages.index(stage)
+
+    def nonnegative(value):
+        return type(value) is int and value >= 0
+
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def unique_tokens(value):
+        return (type(value) is list and len(value) <= seed_budget
+                and all(type(token) is str and token for token in value)
+                and len(set(value)) == len(value))
+
+    counts, exposure = payload["counts"], payload["exposure"]
+    if (type(counts) is not dict or not counts or any(
+            not token or type(n) is not int or n < 1 for token, n in counts.items())
+            or type(exposure) is not dict or set(exposure) != {"documents", "raw_bytes", "canonical_bytes"}
+            or not all(nonnegative(n) for n in exposure.values()) or exposure["documents"] < 1):
+        raise ValueError("Invalid MinGram corpus counts or exposure")
+    if rank >= 1 and (not unique_tokens(payload["alphabet"]) or not unique_tokens(payload["atoms"])
+                      or not finite(payload["unit_coverage"]) or not 0 <= payload["unit_coverage"] <= 1):
+        raise ValueError("Invalid MinGram alphabet state")
+    if rank >= 2 and (not unique_tokens(payload["seed_vocabulary"])
+                      or type(payload["seed_info"]) is not dict
+                      or not nonnegative(payload["fallback_bytes"])
+                      or not nonnegative(payload["weighted_sites"])):
+        raise ValueError("Invalid MinGram seed state")
+    if rank >= 3:
+        allowed = set(payload["seed_vocabulary"]) | set(payload["alphabet"]) | set(forced)
+        em = payload["unigram_state"]
+        if type(em) is not dict or not unique_tokens(em["active"]) or not em["active"]:
+            raise ValueError("Invalid MinGram EM vocabulary")
+        active = set(em["active"])
+        if (not active.issubset(allowed)
+                or type(em["log_probs"]) is not dict or set(em["log_probs"]) != active
+                or not all(finite(x) for x in em["log_probs"].values())
+                or type(em["counts"]) is not dict or not set(em["counts"]).issubset(allowed)
+                or not all(nonnegative(x) for x in em["counts"].values())
+                or not all(finite(em[k]) for k in ("fallback_cost", "total_nll"))
+                or not all(nonnegative(em[k]) for k in (
+                    "dangling_filtered", "pruning_rounds", "zero_pruned", "loss_pruned"))
+                or em["final_done"] is not (stage == "unigram_final")):
+            raise ValueError("Invalid MinGram EM state")
 
 
 def train_mingram_unigram_resumable(
@@ -261,7 +309,7 @@ def train_mingram_unigram_resumable(
                     **resumed_payload,
                     "unigram_state": {
                         "dangling_filtered": dangling_filtered,
-                        "active": active,
+                        "active": sorted(active),
                         "log_probs": log_probs,
                         "fallback_cost": fallback_cost,
                         "counts": dict(counts),
@@ -342,7 +390,7 @@ def train_mingram_unigram_resumable(
                     **resumed_payload,
                     "unigram_state": {
                         "dangling_filtered": dangling_filtered,
-                        "active": active,
+                        "active": sorted(active),
                         "log_probs": log_probs,
                         "fallback_cost": fallback_cost,
                         "counts": dict(counts),
@@ -374,7 +422,7 @@ def train_mingram_unigram_resumable(
                     **resumed_payload,
                     "unigram_state": {
                         "dangling_filtered": dangling_filtered,
-                        "active": active,
+                        "active": sorted(active),
                         "log_probs": log_probs,
                         "fallback_cost": fallback_cost,
                         "counts": dict(counts),
