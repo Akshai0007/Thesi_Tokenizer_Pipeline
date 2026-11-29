@@ -208,7 +208,7 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
     assert "hub_upload" not in json.loads((art_dir / "production_manifest.json").read_text(encoding="utf-8"))
 
 
-def test_discover_artifact_dir_best_priority_and_mtime_fallback(tmp_path):
+def test_discover_artifact_dir_best_priority_and_no_mtime_fallback(tmp_path):
     cfg_path = REPO / "configs/dgx_final_mingram.yaml"
     runs_dir = tmp_path / "runs"
     run_root = runs_dir / "disc_test"
@@ -219,15 +219,15 @@ def test_discover_artifact_dir_best_priority_and_mtime_fallback(tmp_path):
         d.mkdir(parents=True)
         (d / "ml-mingram.json").write_text("{}", encoding="utf-8")
 
-    # Set explicit mtimes so `newer` (even though alphabetically before `older`) wins by mtime
+    # Set explicit mtimes; without best/ or deterministic clean tok_key dir, mtime guessing MUST fail closed
     os.utime(older / "ml-mingram.json", (1_700_000_000, 1_700_000_000))
     os.utime(newer / "ml-mingram.json", (1_700_001_000, 1_700_001_000))
 
-    overrides = [f"paths.runs={json.dumps(str(runs_dir))}", "name=disc_test"]
-    found_mtime = mtv._discover_artifact_dir(cfg_path, None, overrides)
-    assert found_mtime == newer.resolve()
+    overrides = [f"paths.runs={json.dumps(str(runs_dir))}", f"paths.clean={json.dumps(str(tmp_path / 'empty_clean'))}", "name=disc_test"]
+    with pytest.raises(FileNotFoundError, match="Deterministic artifact lookup failed"):
+        mtv._discover_artifact_dir(cfg_path, None, overrides)
 
-    # Once best/ml-mingram.json exists, it takes priority even if older than another variant
+    # Once best/ml-mingram.json exists, it takes priority cleanly
     best.mkdir(parents=True)
     (best / "ml-mingram.json").write_text("{}", encoding="utf-8")
     os.utime(best / "ml-mingram.json", (1_699_000_000, 1_699_000_000))
