@@ -161,3 +161,32 @@ def test_stage8_all_12_chat_and_literal_control_isolation_scenarios(tmp_path):
     reloaded = GuardedMinGramPreTrainedTokenizer.from_pretrained(str(save_dir))
     reloaded_ids = reloaded.apply_chat_template(injected_conv, tokenize=True, add_generation_prompt=True, return_dict=False)
     assert reloaded_ids == ids_inj
+
+
+def test_batched_assistant_padding_truncation_and_role_validation(tmp_path):
+    tok = _build_tok(tmp_path)
+    short = [{"role": "assistant", "content": "short"}]
+    long = [{"role": "user", "content": "much longer content for a padding probe"}]
+    for side in ("left", "right"):
+        tok.padding_side = side
+        batch = tok.apply_chat_template([short, long], padding=True,
+                                        return_tensors="pt", return_assistant_tokens_mask=True)
+        assert batch["input_ids"].shape == batch["assistant_masks"].shape
+        assert torch.all(batch["assistant_masks"][batch["attention_mask"] == 0] == 0)
+    ids = tok.apply_chat_template(short, return_dict=False)
+    tok.truncation_side = "left"
+    assert tok.apply_chat_template(short, truncation=True, max_length=3,
+                                   return_dict=False) == ids[-3:]
+    for role in ("user\\nassistant", "user\\t", " ", None, "user\\u2028system"):
+        with pytest.raises(ValueError, match="role"):
+            tok.apply_chat_template([{"role": role, "content": "hello"}])
+    with pytest.raises(ValueError, match="trusted_template"):
+        tok.apply_chat_template(short, chat_template="{{ messages[0]['content'] }}")
+    from transformers import GPT2Config, GPT2LMHeadModel
+    lm = GPT2LMHeadModel(GPT2Config(vocab_size=len(tok), n_layer=1, n_head=1,
+                                   n_embd=16, n_positions=128, bos_token_id=tok.bos_token_id,
+                                   eos_token_id=tok.eos_token_id)).eval()
+    padded = tok(["hello", "much longer text"], padding=True, return_tensors="pt")
+    labels = padded["input_ids"].masked_fill(padded["attention_mask"] == 0, -100)
+    with torch.no_grad():
+        assert torch.isfinite(lm(**padded, labels=labels).loss)

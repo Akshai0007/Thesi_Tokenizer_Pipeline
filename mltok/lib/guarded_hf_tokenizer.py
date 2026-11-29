@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -199,10 +200,10 @@ class GuardedMinGramPreTrainedTokenizer(PreTrainedTokenizer):
                 raise ValueError(f"Conversation message {idx} must be a dict")
             role = msg.get("role")
             content = msg.get("content")
-            if not isinstance(role, str) or not role.strip():
-                raise ValueError(f"Message {idx} 'role' must be a non-empty string")
-            if _IM_START in role or _IM_END in role or any(sp in role for sp in self._backend.special_ids):
+            if isinstance(role, str) and any(sp in role for sp in self._backend.special_ids):
                 raise ValueError(f"Message {idx} 'role' must not contain control token strings")
+            if not isinstance(role, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", role):
+                raise ValueError(f"Message {idx} 'role' must be a single lowercase ASCII role label")
             if not isinstance(content, str):
                 raise ValueError(f"Message {idx} 'content' must be a string")
 
@@ -256,10 +257,13 @@ class GuardedMinGramPreTrainedTokenizer(PreTrainedTokenizer):
         return_dict: bool = True,
         return_assistant_tokens_mask: bool = False,
         tokenizer_kwargs: dict[str, Any] | None = None,
+        trusted_template: bool = False,
         **kwargs: Any,
     ) -> str | list[str] | list[int] | list[list[int]] | BatchEncoding:
         """Render and tokenize chat conversations with strict segment-isolated literal control safety."""
         if chat_template is not None or tools is not None or documents is not None:
+            if trusted_template is not True:
+                raise ValueError("Custom templates, tools and documents require trusted_template=True")
             return super().apply_chat_template(
                 conversation,
                 tools=tools,
@@ -295,57 +299,35 @@ class GuardedMinGramPreTrainedTokenizer(PreTrainedTokenizer):
 
         encoded_ids = [r[1] for r in results]
         encoded_masks = [r[2] for r in results]
-        if truncation and max_length is not None:
-            encoded_ids = [ids[:max_length] for ids in encoded_ids]
-            encoded_masks = [m[:max_length] for m in encoded_masks]
+        if truncation:
+            limit = self.model_max_length if max_length is None else max_length
+            if type(limit) is not int or limit < 0:
+                raise ValueError("max_length must be a non-negative integer")
+            for ids, mask in zip(encoded_ids, encoded_masks):
+                if len(ids) > limit:
+                    cut = slice(len(ids) - limit, None) if self.truncation_side == "left" else slice(limit)
+                    ids[:], mask[:] = ids[cut], mask[cut]
 
-        if not return_dict:
-            if return_tensors is not None or (padding and is_batched):
-                pass
-            else:
-                return encoded_ids if is_batched else encoded_ids[0]
-
-        payload: dict[str, Any] = {"input_ids": encoded_ids if is_batched else encoded_ids[0]}
+        if return_assistant_tokens_mask and not return_dict:
+            raise ValueError("Assistant token masks require return_dict=True")
+        batch = self.pad(
+            {"input_ids": encoded_ids},
+            padding=padding,
+            max_length=max_length if padding == "max_length" else None,
+            return_attention_mask=True,
+            return_tensors=None,
+        )
         if return_assistant_tokens_mask:
-            payload["assistant_masks"] = encoded_masks if is_batched else encoded_masks[0]
-
-        if is_batched:
-            batch = self.pad(
-                payload,
-                padding=padding if padding is not False else False,
-                max_length=max_length if padding == "max_length" else None,
-                return_attention_mask=True,
-                return_tensors=return_tensors,
-            )
-            if not return_dict:
-                return batch["input_ids"]
-            return batch
-
-        if padding == "max_length" and max_length is not None:
-            padded = self.pad(
-                {"input_ids": [encoded_ids[0]], **({"assistant_masks": [encoded_masks[0]]} if return_assistant_tokens_mask else {})},
-                padding="max_length",
-                max_length=max_length,
-                return_attention_mask=True,
-                return_tensors=return_tensors,
-            )
-            if not return_dict:
-                return padded["input_ids"]
-            return padded
-
-        att = [1] * len(encoded_ids[0])
-        single: dict[str, Any] = {"input_ids": encoded_ids[0], "attention_mask": att}
-        if return_assistant_tokens_mask:
-            single["assistant_masks"] = encoded_masks[0]
-        if return_tensors is not None:
-            single_batch = self.pad(
-                {"input_ids": [encoded_ids[0]], **({"assistant_masks": [encoded_masks[0]]} if return_assistant_tokens_mask else {})},
-                padding=False,
-                return_attention_mask=True,
-                return_tensors=return_tensors,
-            )
-            return single_batch if return_dict else single_batch["input_ids"]
-        return BatchEncoding(single) if return_dict else encoded_ids[0]
+            masks = []
+            for ids, mask in zip(batch["input_ids"], encoded_masks):
+                extra = [0] * (len(ids) - len(mask))
+                masks.append(extra + mask if self.padding_side == "left" else mask + extra)
+            batch["assistant_masks"] = masks
+        payload = dict(batch)
+        if not is_batched and return_tensors is None:
+            payload = {key: values[0] for key, values in payload.items()}
+        result = BatchEncoding(payload, tensor_type=return_tensors)
+        return result if return_dict else result["input_ids"]
 
     def save_vocabulary(
         self, save_directory: str, filename_prefix: str | None = None
