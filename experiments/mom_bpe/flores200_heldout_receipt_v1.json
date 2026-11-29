@@ -1,0 +1,24 @@
+{
+  "schema": "mltok.heldout_receipt.v1",
+  "dataset": "FLORES-200 (Meta/NLLB official tarball)",
+  "source_url": "https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz",
+  "archive_sha256": "b8b0b76783024b85797e5cc75064eb83fc5288b41e9654dabc7be6ae944011f6",
+  "language": "mal_Mlym",
+  "normalizer": "ml_conservative",
+  "splits": {
+    "dev": {
+      "sentences": 997,
+      "articles": 281
+    },
+    "devtest": {
+      "sentences": 1012,
+      "articles": 281
+    }
+  },
+  "expected_docs": 562,
+  "expected_canonical_bytes": 803710,
+  "expected_canonical_sha256": "9da73ccd4385b9c67db7c9baffa9b0d1bb7752e773af3cbd1b0d9742fea762b9",
+  "expected_nfc_sha256": "5de08b61fd2a7e0df7a685a48d39a883a9c7882ca79aafab4a2097c5b7c28a94",
+  "file_lf_sha256": "ec3c935938515099938fe4dce9c5a1a9ceeced72f7955d2a5e9acefe2bf9b977",
+  "file_crlf_sha256": "3e3957e1e9a8003a634420dc44e5c65a5884a4aec10ba238c55f44a9bab2bd5d"
+}
