@@ -25,26 +25,52 @@ from .lib.io import iter_docs, list_shards
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-def ingest_sources(sources: list, raw_dir, log=print) -> list[str]:
+def ingest_sources(sources: list, raw_dir, log=print, *, strict_sources: bool = False) -> list[str]:
     """Run every source plugin once; finished raw files are reused (delete one to refetch)."""
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = raw_dir / "ingest_manifest.json"
+    existing_manifest: dict = {}
+    if manifest_path.is_file():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8")).get("sources", {})
+        except Exception:
+            existing_manifest = {}
+
     out_paths = []
+    manifest_sources: dict[str, dict] = {}
     for spec in sources:
         s = registry.spec_of(spec)
         sid, max_docs = s.get("id", s["type"]), int(s.get("max_docs", 0) or 0)
+        if strict_sources and s.get("type") == "hf_stream" and not s.get("revision"):
+            raise ValueError(f"[ingest] {sid}: hf_stream source must pin a 'revision' when strict_sources=True")
+
         out = raw_dir / f"{sid}.jsonl.gz"
         out_paths.append(str(out))
         if out.exists():
             log(f"[ingest] {sid}: exists, skipping")
+            prev = existing_manifest.get(sid, {})
+            manifest_sources[sid] = {
+                "id": sid,
+                "type": s.get("type"),
+                "revision": s.get("revision"),
+                "license": s.get("license"),
+                "max_docs": max_docs,
+                "path": str(out),
+                "bytes": out.stat().st_size,
+                "docs": prev.get("docs"),
+                "status": "reused",
+            }
             continue
         try:
             src = registry.make("source", {**s, "id": sid})
         except Exception as e:  # noqa: BLE001
+            if strict_sources:
+                raise RuntimeError(f"[ingest] {sid}: cannot build source plugin ({type(e).__name__}: {e})") from e
             log(f"[ingest] {sid}: cannot build source plugin ({type(e).__name__}: {e})")
             out_paths.pop()
             continue
-        n, tmp = 0, str(out) + ".tmp"
+        n, tmp = 0, str(out) + ".partial"
         try:
             with gzip.open(tmp, "wt", encoding="utf-8") as f:
                 for d in src.iter_docs():
@@ -57,12 +83,42 @@ def ingest_sources(sources: list, raw_dir, log=print) -> list[str]:
                         break
                     if n % 100_000 == 0:
                         log(f"[ingest] {sid}: {n} docs")
+            if strict_sources and n == 0:
+                raise RuntimeError(f"[ingest] {sid}: source yielded 0 documents under strict_sources=True")
             os.replace(tmp, out)
+            file_bytes = out.stat().st_size
+            sha_h = hashlib.sha256()
+            with open(out, "rb") as rf:
+                for chunk in iter(lambda: rf.read(65536), b""):
+                    sha_h.update(chunk)
+            manifest_sources[sid] = {
+                "id": sid,
+                "type": s.get("type"),
+                "hf": s.get("hf"),
+                "name": s.get("name"),
+                "data_dir": s.get("data_dir"),
+                "revision": s.get("revision"),
+                "license": s.get("license"),
+                "max_docs": max_docs,
+                "path": str(out),
+                "docs": n,
+                "bytes": file_bytes,
+                "sha256": sha_h.hexdigest(),
+                "status": "ingested",
+            }
             log(f"[ingest] {sid}: wrote {n} docs -> {out}")
-        except Exception as e:  # noqa: BLE001 - a failing dataset must not abort the whole run
-            log(f"[ingest] {sid}: FAILED after {n} docs ({type(e).__name__}: {e}); check the source params")
+        except Exception as e:  # noqa: BLE001 - a failing dataset aborts strict runs; non-strict logs & continues
             Path(tmp).unlink(missing_ok=True)
             out_paths.pop()
+            if strict_sources:
+                raise RuntimeError(f"[ingest] {sid}: FAILED after {n} docs ({type(e).__name__}: {e})") from e
+            log(f"[ingest] {sid}: FAILED after {n} docs ({type(e).__name__}: {e}); check the source params")
+
+    if manifest_sources:
+        with atomic_writer(manifest_path, overwrite=True) as stream:
+            stream.write(
+                (json.dumps({"schema": "mltok.ingest_manifest.v1", "sources": manifest_sources}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            )
     return out_paths
 
 

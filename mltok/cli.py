@@ -48,7 +48,8 @@ def cmd_ingest(a):
 
     cfg = load_config(a.config, _kv(a.set))
     _plugins(cfg)
-    ingest_sources(cfg["sources"], cfg["paths"]["raw"], log=_log)
+    strict_sources = bool(cfg.get("ingest", {}).get("strict_sources", cfg.get("strict_sources", False)))
+    ingest_sources(cfg["sources"], cfg["paths"]["raw"], log=_log, strict_sources=strict_sources)
 
 
 def cmd_clean(a):
