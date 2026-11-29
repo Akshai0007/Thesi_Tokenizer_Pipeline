@@ -28,6 +28,13 @@ def test_profile_configs_schema_lf_and_isolation():
         assert cfg["ingest"]["strict_sources"] is True
         assert [s["revision"] for s in cfg["sources"]] == [s["revision"] for s in cfg_main["sources"]]
 
+    left, right = [yaml.safe_load((REPO / f"configs/dgx_profile_mingram_{n}mb.yaml").read_bytes())
+                   for n in (100, 300)]
+    assert left["sources"] == right["sources"] == cfg_main["sources"]
+    assert left["split"]["eval_permille"] == right["split"]["eval_permille"] == cfg_main["split"]["eval_permille"]
+    assert left["components"] == right["components"] == cfg_main["components"]
+    assert left["paths"]["raw"] == right["paths"]["raw"]
+
 
 def test_mingram_profile_harness_cpu_end_to_end(tmp_path):
     raw_dir = tmp_path / "raw"
@@ -66,8 +73,11 @@ def test_mingram_profile_harness_cpu_end_to_end(tmp_path):
         "resources.threads=1",
         "sync.enabled=false",
     ]
+    cfg_path = tmp_path / "synthetic_profile.yaml"
+    profile_config = (REPO / "configs/dgx_profile_mingram_100mb.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(profile_config.replace("production: true\n", ""), encoding="utf-8")
     report = profile_run(
-        config_path=REPO / "configs/dgx_profile_mingram_100mb.yaml",
+        config_path=cfg_path,
         overrides=overrides,
         heldout_path=heldout,
         skip_ingest=True,
@@ -79,5 +89,7 @@ def test_mingram_profile_harness_cpu_end_to_end(tmp_path):
     assert report["timings_s"]["train_s"] >= 0
     assert report["timings_s"]["verify_s"] >= 0
     assert report["disk_bytes"]["artifact_dir"] > 0
+    assert report["disk_sampling"]["samples"] >= 2
+    assert report["disk_sampling"]["peak_logical_bytes"]["runs"] >= report["disk_bytes"]["artifact_dir"]
     assert report["tokenizer_stats"]["vocab_size"] == 700
     assert report["ood_heldout"]["mingram_roundtrip_mismatches"] == 0

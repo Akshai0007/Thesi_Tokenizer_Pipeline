@@ -1,7 +1,8 @@
 # DGX 300 MB CPU Resource Profiling Config - ML-MinGram-WP-G1000
 name: dgx_profile_mingram_300mb
+production: true
 paths:
-  raw: /jupyter/socse.user63/nextgen-work/profile-300mb/raw
+  raw: /jupyter/socse.user63/nextgen-work/main-tok/raw
   clean: /jupyter/socse.user63/nextgen-work/profile-300mb/clean
   runs: /jupyter/socse.user63/nextgen-work/profile-300mb/runs
 
@@ -9,18 +10,18 @@ ingest:
   strict_sources: true
 
 sources:
-  - {type: hf_stream, id: fineweb2, hf: HuggingFaceFW/fineweb-2, name: mal_Mlym, revision: af9c13333eb981300149d5ca60a8e9d659b276b9, license: odc-by, split: train, text: text, max_docs: 160000}
-  - {type: hf_stream, id: wikipedia, hf: wikimedia/wikipedia, name: 20231101.ml, revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa, license: cc-by-sa-3.0, split: train, text: text, max_docs: 160000}
-  - {type: hf_stream, id: sangraha, hf: ai4bharat/sangraha, data_dir: verified/mal, revision: 8b813c3f62d37b2fa174d68c31e8b35ae2fe85e8, license: cc-by-4.0, split: train, text: text, max_docs: 160000}
+  - {type: hf_stream, id: fineweb2, hf: HuggingFaceFW/fineweb-2, name: mal_Mlym, revision: af9c13333eb981300149d5ca60a8e9d659b276b9, license: odc-by, split: train, text: text, max_docs: 350000}
+  - {type: hf_stream, id: wikipedia, hf: wikimedia/wikipedia, name: 20231101.ml, revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa, license: cc-by-sa-3.0, split: train, text: text}
+  - {type: hf_stream, id: sangraha, hf: ai4bharat/sangraha, data_dir: verified/mal, revision: 8b813c3f62d37b2fa174d68c31e8b35ae2fe85e8, license: cc-by-4.0, split: train, text: text}
 
 filters:
   - {type: length, min_chars: 80, max_chars: 300000}
   - {type: ml_ratio, min_ratio: 0.5}
   - {type: line_repetition}
-  - {type: decontaminate, strict: true, receipt_path: experiments/mom_bpe/flores200_heldout_receipt_v1.json, paths: [/jupyter/socse.user63/nextgen-work/local_uploads/flores200_mal_Mlym_heldout.jsonl]}
+  - {type: decontaminate, strict: true, receipt_path: experiments/mom_bpe/flores200_heldout_receipt_v1.json, paths: [/jupyter/socse.user63/nextgen-work/local_uploads/flores200_mal_Mlym_heldout.jsonl], optional_paths: [/jupyter/socse.user63/nextgen-work/local_uploads/validation.jsonl]}
 
 split:
-  eval_permille: 4
+  eval_permille: 3
   shard_mb: 64
   max_train_mb: 300
   balance: true
