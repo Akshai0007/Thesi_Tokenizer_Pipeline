@@ -17,11 +17,14 @@ class HFHubStore(Store):
     verified_snapshots = True
 
     def __init__(self, repo, private=True, repo_type="model", prefix="mltok", token_env="HF_TOKEN",
-                 retries=3, squash_every=0):
+                 retries=3, squash_every=0, read_only=False):
         if type(private) is not bool:
             raise ValueError("Hub privacy must be explicitly set to true or false")
+        if type(read_only) is not bool:
+            raise ValueError("Hub read_only must be explicitly set to true or false")
         self.repo, self.private, self.repo_type = repo, private, repo_type
         self.prefix, self.token_env, self.retries = prefix.strip("/"), token_env, retries
+        self.read_only = read_only
         if self.prefix:
             relative_path(self.prefix)
         if squash_every:
@@ -70,6 +73,8 @@ class HFHubStore(Store):
                 time.sleep(2 ** (i + 1))
 
     def _ensure_repo(self, api):
+        if self.read_only:
+            raise StoreAccessError("Hub store is configured in read-only mode")
         self._retry(lambda: api.create_repo(self.repo, repo_type=self.repo_type, private=self.private, exist_ok=True))
 
     def revision(self, create=False):
@@ -96,6 +101,8 @@ class HFHubStore(Store):
             revision=revision, local_dir=directory, force_download=True), entry=True))
 
     def push_at(self, files, message, parent):
+        if self.read_only:
+            raise StoreAccessError("Hub store is configured in read-only mode")
         from huggingface_hub import CommitOperationAdd
 
         # Recheck visibility before each write, including manifest publication.
@@ -116,6 +123,8 @@ class HFHubStore(Store):
 
     # ------------------------------------------------------------------ contract
     def push(self, files, message=""):
+        if self.read_only:
+            raise StoreAccessError("Hub store is configured in read-only mode")
         files = list(files)
         if any(r.startswith("snapshots/") for _, r in files):
             raise StoreAccessError("Use verified publication for the Hub snapshot namespace")

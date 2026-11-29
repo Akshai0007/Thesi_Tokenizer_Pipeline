@@ -337,13 +337,12 @@ def verify_and_package(
         if info.private is not True:
             raise ValueError(f"Refusing to push to non-private Hugging Face repository: {push_hub}")
         upload_files = [art_dir / name for name in sorted(files_meta)] + [manifest_path]
-        ops = [
-            CommitOperationAdd(
-                path_in_repo=f"{hub_prefix}/{p.name}" if hub_prefix else p.name,
-                path_or_fileobj=str(p),
-            )
-            for p in upload_files
-        ]
+        expected_sizes: dict[str, int] = {}
+        ops = []
+        for p in upload_files:
+            remote_path = f"{hub_prefix}/{p.name}" if hub_prefix else p.name
+            expected_sizes[remote_path] = p.stat().st_size
+            ops.append(CommitOperationAdd(path_in_repo=remote_path, path_or_fileobj=str(p)))
         commit = api.create_commit(
             push_hub,
             repo_type="model",
@@ -351,8 +350,40 @@ def verify_and_package(
             operations=ops,
             commit_message=f"Upload verified ML-MinGram production tokenizer ({art_dir.name})",
         )
-        manifest["hub_upload"] = {"repo": push_hub, "prefix": hub_prefix, "revision": commit.oid, "files_uploaded": len(ops)}
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        remote_infos = api.get_paths_info(
+            push_hub,
+            paths=sorted(expected_sizes),
+            revision=commit.oid,
+            repo_type="model",
+        )
+        verified_remote: dict[str, int] = {}
+        for item in remote_infos or []:
+            rpath = getattr(item, "path", None)
+            rsize = getattr(item, "size", None)
+            if rpath is not None and rsize is not None:
+                verified_remote[str(rpath)] = int(rsize)
+        missing_or_mismatch = [
+            f"{rp} (expected={exp}, got={verified_remote.get(rp)!r})"
+            for rp, exp in sorted(expected_sizes.items())
+            if verified_remote.get(rp) != exp
+        ]
+        if missing_or_mismatch:
+            raise RuntimeError(
+                "Hugging Face upload verification failed for paths: " + ", ".join(missing_or_mismatch)
+            )
+        hub_receipt = {
+            "repo": push_hub,
+            "prefix": hub_prefix,
+            "revision": commit.oid,
+            "files_uploaded": len(ops),
+            "verified_paths": verified_remote,
+        }
+        receipt_path = art_dir / "hub_upload_receipt.json"
+        receipt_path.write_text(
+            json.dumps(hub_receipt, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        manifest["hub_upload"] = hub_receipt
 
     return manifest
 

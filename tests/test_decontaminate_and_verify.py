@@ -189,6 +189,10 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
             self.ops = operations
             return SimpleNamespace(oid="1" * 40)
 
+        def get_paths_info(self, repo, paths=None, revision=None, repo_type="model"):
+            op_sizes = {op.path_in_repo: Path(op.path_or_fileobj).stat().st_size for op in self.ops}
+            return [SimpleNamespace(path=p, size=op_sizes[p]) for p in (paths or []) if p in op_sizes]
+
     import huggingface_hub
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
     pushed = mtv.verify_and_package(
@@ -200,6 +204,8 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
     assert os.environ.get("HF_HUB_DISABLE_XET") == "1"
     assert pushed["hub_upload"]["prefix"] == "main_tokenizer"
     assert pushed["hub_upload"]["files_uploaded"] >= 5
+    assert (art_dir / "hub_upload_receipt.json").is_file()
+    assert "hub_upload" not in json.loads((art_dir / "production_manifest.json").read_text(encoding="utf-8"))
 
 
 def test_discover_artifact_dir_best_priority_and_mtime_fallback(tmp_path):
