@@ -168,3 +168,22 @@ def test_boundary_guarded_hybrid_triggers_picky_remove_under_negative_guard_offs
     assert reloaded.encode_batch(probes) == backend.encode_batch(probes)
     for probe in probes:
         assert reloaded.decode(reloaded.encode_offsets(probe).ids) == reloaded.expected(probe)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("\u0d7b\u0d4d\u0d31", {0, 3}),
+    ("\u0d15\u0d00\u0d15", {0, 2, 3}),
+    ("\u0d38\u0d4d\u0d0e", {0, 2, 3}),
+])
+def test_versioned_orthographic_boundary_reference(text, expected):
+    from types import SimpleNamespace
+    from mltok.lib.unicode_ml import akshara_starts
+    from mltok.plugins.metric.akshara_offsets_v2 import orthographic_starts
+
+    assert orthographic_starts(text) == expected
+    assert akshara_starts(text) != expected
+    tok = SimpleNamespace(encode_offsets=lambda t: SimpleNamespace(
+        text=t, offsets=[(i, i + 1) for i in range(len(t))]))
+    metric = registry.make("metric", "akshara_offsets_v2")
+    report = metric.compute(tok, [(text, "fixture")])
+    assert report["akshara_v2_distinct_cuts"] == len(set(range(len(text) + 1)) - expected)
