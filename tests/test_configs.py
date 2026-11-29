@@ -8,7 +8,16 @@ from mltok import registry
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
-SPLIT_KEYS = {"eval_permille", "shard_mb", "max_train_mb", "balance", "weights"}
+SPLIT_KEYS = {
+    "eval_permille",
+    "shard_mb",
+    "max_train_mb",
+    "balance",
+    "weights",
+    "strict_balance",
+    "shortfall_policy",
+    "share_tolerance",
+}
 RES_KEYS = {"workers", "threads", "max_word_types", "spm_max_mb", "max_docs_per_shard"}
 PROXY_KEYS = {"enabled", "top_k", "always_include", "model", "seq_len", "batch", "micro_batch", "gpus", "train_mb", "eval_mb", "epochs",
               "checkpoint_every_steps", "seeds", "seed", "lr", "vocab_sweep"}
