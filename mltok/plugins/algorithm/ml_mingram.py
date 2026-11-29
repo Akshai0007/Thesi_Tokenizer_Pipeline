@@ -9,6 +9,10 @@ from mltok.contracts import Algorithm
 from mltok.lib.bpe_core import CONFIDENCE_SCALE
 from mltok.lib.hybrid_units_v2 import select_alphabet_v2
 from mltok.lib.io import data_fingerprint, iter_docs
+from mltok.lib.mingram_checkpoint import (
+    CheckpointManager,
+    train_mingram_unigram_resumable,
+)
 from mltok.lib.mingram_core import (
     MinGramBackend,
     SCHEMA,
@@ -123,63 +127,156 @@ class MLMinGram(Algorithm):
         def presplit(text):
             return pretokenizer_split(native.pre_tokenizer, text)
 
-        counts, exposure = Counter(), Counter()
         limit = ctx.resources.get("max_docs_per_shard", 0)
         max_types = ctx.resources.get("max_word_types", 0)
-        for shard in ctx.shard_paths:
-            for raw, _ in islice(iter_docs(shard), limit or None):
-                canonical_text = native.normalizer.normalize_str(raw)
-                exposure.update(
-                    documents=1,
-                    raw_bytes=len(raw.encode("utf-8")),
-                    canonical_bytes=len(canonical_text.encode("utf-8")),
-                )
-                surface = encode_transport(canonical_text) if use_uniform else canonical_text
-                counts.update(merge_domains(surface, presplit))
-
+        data_fp = data_fingerprint(ctx.shard_paths)
         target_lexical_vocab = ctx.vocab - len(ctx.specials) - 256
-        if target_lexical_vocab < 2 or not counts:
-            raise ValueError("ML-MinGram requires a nonempty corpus and lexical capacity above fallback")
+        if target_lexical_vocab < 2:
+            raise ValueError("ML-MinGram requires lexical capacity above fallback")
 
         seed_vocab = max(ctx.vocab, int(round(ctx.vocab * self.seed_multiplier)))
         seed_budget = seed_vocab - len(ctx.specials) - 256
         extra_forced = (SP, ESC) if use_uniform else ()
-        alphabet, atoms, unit_coverage = select_alphabet_v2(
-            counts,
-            "hybrid",
-            min(target_lexical_vocab // 2, seed_budget // 2),
-            self.alphabet_coverage,
-            self.hybrid_min_count,
-            self.atom_cap,
-            extra_forced=extra_forced,
-        )
+
+        enable_ckpt = bool(ctx.resources.get("checkpoint", True))
+        ckpt_dir = ctx.resources.get("checkpoint_dir") or (Path(ctx.out_dir) / ".checkpoints")
+        ckpt_mgr = None
+        state_stage = None
+        state_payload: dict = {}
+        on_ckpt = ctx.resources.get("_on_checkpoint")
+        if enable_ckpt:
+            compat_key = keyhash(
+                data_fp,
+                ctx.vocab,
+                list(ctx.specials),
+                use_uniform,
+                limit,
+                max_types,
+                self.seed_multiplier,
+                self.guard_milli,
+                self.akshara_guard_milli,
+                self.picky_threshold_milli,
+                self.alphabet_coverage,
+                self.shrink_factor,
+                self.em_iters,
+                self.final_em_iters,
+                self.filter_malayalam_dangling,
+                mingram_encoder_identity(),
+            )
+            keep_gens = int(ctx.resources.get("checkpoint_keep", 2))
+            ckpt_mgr = CheckpointManager(ckpt_dir, compat_key=compat_key, keep_generations=keep_gens)
+            loaded = ckpt_mgr.load_latest()
+            if loaded is not None:
+                state_stage, state_payload = loaded
+
+        if "counts" in state_payload and "exposure" in state_payload:
+            counts = Counter(state_payload["counts"])
+            exposure = Counter(state_payload["exposure"])
+        else:
+            counts, exposure = Counter(), Counter()
+            for shard in ctx.shard_paths:
+                for raw, _ in islice(iter_docs(shard), limit or None):
+                    canonical_text = native.normalizer.normalize_str(raw)
+                    exposure.update(
+                        documents=1,
+                        raw_bytes=len(raw.encode("utf-8")),
+                        canonical_bytes=len(canonical_text.encode("utf-8")),
+                    )
+                    surface = encode_transport(canonical_text) if use_uniform else canonical_text
+                    counts.update(merge_domains(surface, presplit))
+            if not counts:
+                raise ValueError("ML-MinGram requires a nonempty corpus and lexical capacity above fallback")
+            state_payload = {"counts": dict(counts), "exposure": dict(exposure)}
+            if ckpt_mgr is not None:
+                ckpt_mgr.save("corpus_counts", state_payload)
+            if on_ckpt is not None:
+                on_ckpt("corpus_counts", 0)
 
         selected = sorted(counts.items(), key=lambda row: (-row[1], row[0]))
         if max_types:
             selected = selected[:max_types]
 
-        examples, fallback_bytes, weighted_sites = guarded_examples(selected, alphabet, atoms)
-        seed_program, seed_info = fit(
-            alphabet,
-            examples,
-            seed_budget,
-            threshold=self.picky_threshold_milli,
-            penalty=self.guard_milli,
-        )
+        if "alphabet" in state_payload and "atoms" in state_payload and "unit_coverage" in state_payload:
+            alphabet = list(state_payload["alphabet"])
+            atoms = list(state_payload["atoms"])
+            unit_coverage = float(state_payload["unit_coverage"])
+        else:
+            alphabet, atoms, unit_coverage = select_alphabet_v2(
+                counts,
+                "hybrid",
+                min(target_lexical_vocab // 2, seed_budget // 2),
+                self.alphabet_coverage,
+                self.hybrid_min_count,
+                self.atom_cap,
+                extra_forced=extra_forced,
+            )
+            state_payload = {
+                **state_payload,
+                "alphabet": alphabet,
+                "atoms": atoms,
+                "unit_coverage": unit_coverage,
+            }
+            if ckpt_mgr is not None:
+                ckpt_mgr.save("alphabet", state_payload)
+            if on_ckpt is not None:
+                on_ckpt("alphabet", 0)
+
+        if "seed_vocabulary" in state_payload and "seed_info" in state_payload:
+            seed_vocabulary = list(state_payload["seed_vocabulary"])
+            seed_info = dict(state_payload["seed_info"])
+            fallback_bytes = int(state_payload["fallback_bytes"])
+            weighted_sites = int(state_payload["weighted_sites"])
+        else:
+            examples, fallback_bytes, weighted_sites = guarded_examples(selected, alphabet, atoms)
+            seed_program, seed_info = fit(
+                alphabet,
+                examples,
+                seed_budget,
+                threshold=self.picky_threshold_milli,
+                penalty=self.guard_milli,
+            )
+            seed_vocabulary = list(seed_program.vocabulary())
+            state_payload = {
+                **state_payload,
+                "seed_vocabulary": seed_vocabulary,
+                "seed_info": dict(seed_info),
+                "fallback_bytes": int(fallback_bytes),
+                "weighted_sites": int(weighted_sites),
+            }
+            if ckpt_mgr is not None:
+                ckpt_mgr.save("seed_bpe", state_payload)
+            if on_ckpt is not None:
+                on_ckpt("seed_bpe", 0)
 
         selected_counts = dict(selected)
         protected = set(alphabet) | set(extra_forced)
-        scores, em_stats = train_mingram_unigram(
-            selected_counts,
-            seed_program.vocabulary(),
-            target_vocab=target_lexical_vocab,
-            protected=protected,
-            shrink_factor=self.shrink_factor,
-            em_iters=self.em_iters,
-            final_em_iters=self.final_em_iters,
-            filter_malayalam_dangling=self.filter_malayalam_dangling,
-            akshara_guard_milli=self.akshara_guard_milli,
-        )
+        if ckpt_mgr is not None or on_ckpt is not None:
+            scores, em_stats = train_mingram_unigram_resumable(
+                selected_counts,
+                seed_vocabulary,
+                target_vocab=target_lexical_vocab,
+                protected=protected,
+                shrink_factor=self.shrink_factor,
+                em_iters=self.em_iters,
+                final_em_iters=self.final_em_iters,
+                filter_malayalam_dangling=self.filter_malayalam_dangling,
+                akshara_guard_milli=self.akshara_guard_milli,
+                checkpoint_mgr=ckpt_mgr,
+                initial_state=(state_stage, state_payload) if state_stage else None,
+                on_checkpoint=on_ckpt,
+            )
+        else:
+            scores, em_stats = train_mingram_unigram(
+                selected_counts,
+                seed_vocabulary,
+                target_vocab=target_lexical_vocab,
+                protected=protected,
+                shrink_factor=self.shrink_factor,
+                em_iters=self.em_iters,
+                final_em_iters=self.final_em_iters,
+                filter_malayalam_dangling=self.filter_malayalam_dangling,
+                akshara_guard_milli=self.akshara_guard_milli,
+            )
 
         occupied = len(scores) + len(ctx.specials) + 256
         if self.require_full_vocabulary and occupied != ctx.vocab:
