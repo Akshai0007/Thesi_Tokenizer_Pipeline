@@ -5,3 +5,4 @@
 *.md text eol=lf
 *.json text eol=lf
 *.tex text eol=lf
+notebooks/dgx_mingram_production_readiness.ipynb text eol=lf
