@@ -27,6 +27,9 @@ split:
   shard_mb: 64
   max_train_mb: 1000
   balance: true
+  strict_balance: true
+  shortfall_policy: scale_down
+  share_tolerance: 0.03
   weights: {fineweb2: 0.4, sangraha: 0.3, wikipedia: 0.3}
 
 components:

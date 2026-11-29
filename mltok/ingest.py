@@ -127,17 +127,26 @@ def _source_key(path) -> str:
 
 
 def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=64, max_train_mb=0,
-                 balance=True, weights=None, log=print) -> dict:
+                 balance=True, weights=None, strict_balance: bool = False,
+                 shortfall_policy: str = "reallocate", share_tolerance: float = 0.03, log=print) -> dict:
     """Filters (plugins) + exact dedup + deterministic hash split + sharding.
     Text is NOT normalized here, so normalization remains an experimental factor.
 
-    Source mixing (matters only when `max_train_mb` caps the training set):
+    Source mixing (matters only when `max_train_mb` caps the training set, using decimal MB = 10^6 bytes):
       balance=True   sources are INTERLEAVED, always taking the next document from the source that is furthest
                      below its target share (accepted train bytes / weight). `weights` maps source id -> weight
-                     (default: equal). A source that runs out simply stops contributing; the others fill the cap.
-      balance=False  files are read one after another, so a cap is filled by the FIRST source alone (this is
-                     what silently produced a 100%-web training set before; kept only for reproducing old runs).
+                     (default: equal).
+      shortfall_policy:
+        "reallocate" (default legacy): exhausted sources stop contributing; active sources fill `max_train_mb`.
+        "scale_down": scales the effective train byte cap down to maintain exact target source proportions.
+        "fail": raises RuntimeError if a source exhausts early or share deviates beyond `share_tolerance`.
+      balance=False  files are read one after another, so a cap is filled by the FIRST source alone.
     """
+    if shortfall_policy not in ("reallocate", "fail", "scale_down"):
+        raise ValueError(f"Unsupported shortfall_policy: {shortfall_policy!r}")
+    if strict_balance and not balance:
+        raise ValueError("strict_balance=True requires balance=True")
+
     flt = [registry.make("filter", f) for f in filters]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -149,9 +158,12 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
         for old in (out_dir / sub).glob("*.jsonl.gz"):
             old.unlink()
     seen: set[bytes] = set()
+    split_hashes: dict[str, set[bytes]] = {"train": set(), "eval": set()}
     st: Counter = Counter()
     writers: dict[str, dict] = {}
-    cap = max_train_mb * 1_000_000
+    cap = int(round(max_train_mb * 1_000_000)) if max_train_mb else 0
+    effective_cap = cap
+    exhausted_sources: list[str] = []
 
     def writer(split):
         w = writers.get(split)
@@ -164,8 +176,9 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
         return w
 
     train_bytes = 0
+    train_by_src: Counter = Counter()
 
-    def process(text: str, src: str) -> int:
+    def process(text: str, src: str, src_cap: int | None = None) -> int:
         """Handle one raw document; returns the train bytes it added (0 if filtered/duplicate/eval/capped)."""
         nonlocal train_bytes
         st["seen"] += 1
@@ -181,23 +194,29 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
             return 0
         seen.add(h)
         split = "eval" if int.from_bytes(h[:4], "big") % 1000 < eval_permille else "train"
-        if split == "train" and cap and train_bytes >= cap:
-            return 0
+        if split == "train":
+            if effective_cap and train_bytes >= effective_cap:
+                return 0
+            if src_cap is not None and train_by_src[src] >= src_cap:
+                return 0
         w = writer(split)
         line = json.dumps({"text": text, "src": src}, ensure_ascii=False) + "\n"
         w["f"].write(line)
         nb = len(text.encode("utf-8"))
         w["bytes"] += len(line.encode("utf-8"))
+        split_hashes[split].add(h)
         st[f"{split}_docs"] += 1
         st[f"{split}_bytes"] += nb
         st[f"{split}_docs_{src}"] += 1
         if split == "train":
+            train_by_src[src] += nb
             st[f"train_bytes_{src}"] += nb
             train_bytes += nb
             return nb
         return 0
 
     paths = list(in_paths)
+    target_shares: dict[str, float] = {}
     if not balance or len(paths) == 1:
         if cap and len(paths) > 1:
             log("[clean] WARNING: balance=False with a training cap - the first source will fill the cap alone")
@@ -209,27 +228,85 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
         w = {k: float((weights or {}).get(k, 1.0)) for k in keys}
         if any(x <= 0 for x in w.values()):
             raise ValueError("source weights must be > 0 (remove a source from `sources` to exclude it)")
+        total_w = sum(w.values())
+        target_shares = {k: w[k] / total_w for k in keys}
         its = {k: iter_docs(p) for k, p in zip(keys, paths)}
         acc = {k: 0.0 for k in keys}       # accepted train bytes per source
         consumed = {k: 0 for k in keys}    # raw docs consumed per source (keeps eval proportional after the cap)
         active = list(keys)
+        scale_down_frozen = False
         while active:
-            if cap and train_bytes >= cap:  # training set full: keep reading only to fill the eval split evenly
+            if effective_cap and (train_bytes >= effective_cap or (
+                shortfall_policy == "scale_down" and scale_down_frozen and all(
+                    acc[x] >= target_shares[x] * effective_cap for x in active
+                )
+            )):
+                effective_cap = min(effective_cap, train_bytes)
                 k = min(active, key=lambda x: (consumed[x] / w[x], keys.index(x)))
+            elif shortfall_policy == "scale_down" and scale_down_frozen:
+                elig = [x for x in active if acc[x] < target_shares[x] * effective_cap]
+                if not elig:
+                    effective_cap = min(effective_cap, train_bytes)
+                    continue
+                k = min(elig, key=lambda x: (acc[x] / w[x], keys.index(x)))
             else:
                 k = min(active, key=lambda x: (acc[x] / w[x], keys.index(x)))
             try:
                 text, src = next(its[k])
             except StopIteration:
                 active.remove(k)
+                exhausted_sources.append(k)
+                if effective_cap and train_bytes < effective_cap:
+                    if shortfall_policy == "fail":
+                        raise RuntimeError(
+                            f"[clean] Source '{k}' exhausted at {acc[k]:.0f} bytes before meeting {effective_cap} byte cap"
+                        )
+                    if shortfall_policy == "scale_down":
+                        scaled_from_k = int(round(acc[k] / target_shares[k]))
+                        if scaled_from_k <= 0:
+                            raise RuntimeError(
+                                f"[clean] Source '{k}' yielded 0 training bytes under shortfall_policy='scale_down'"
+                            )
+                        effective_cap = min(effective_cap, scaled_from_k)
+                        scale_down_frozen = True
                 continue
             consumed[k] += 1
-            acc[k] += process(text, src)
+            src_cap = int(round(target_shares[k] * effective_cap)) if (scale_down_frozen and effective_cap) else None
+            acc[k] += process(text, src, src_cap=src_cap)
     for wr in writers.values():
         wr["f"].close()
+    assert split_hashes["train"].isdisjoint(split_hashes["eval"]), "Train/eval hash overlap detected"
     stats = dict(st)
     tot = sum(v for k, v in stats.items() if k.startswith("train_bytes_")) or 1
-    stats["train_share"] = {k[len("train_bytes_"):]: round(v / tot, 3) for k, v in stats.items() if k.startswith("train_bytes_")}
+    stats["train_share"] = {k[len("train_bytes_"):]: round(v / tot, 6) for k, v in stats.items() if k.startswith("train_bytes_")}
+    if target_shares:
+        stats["target_share"] = {k: round(v, 6) for k, v in target_shares.items()}
+        stats["train_share_deviation"] = {
+            k: round(stats["train_share"].get(k, 0.0) - target_shares[k], 6) for k in target_shares
+        }
+        if strict_balance and max_train_mb:
+            for k, dev in stats["train_share_deviation"].items():
+                if abs(dev) > share_tolerance:
+                    raise RuntimeError(
+                        f"[clean] Strict balance violated for '{k}': actual={stats['train_share'].get(k, 0.0):.4f}, "
+                        f"target={target_shares[k]:.4f}, tol={share_tolerance}"
+                    )
+    decon_drops: dict[str, int] = {}
+    for f in flt:
+        dc = getattr(f, "drop_counts", None)
+        if isinstance(dc, dict):
+            for rk, rv in dc.items():
+                decon_drops[rk] = decon_drops.get(rk, 0) + int(rv)
+    if decon_drops:
+        stats["decontaminate_drop_counts"] = decon_drops
+    stats["cap_mb"] = max_train_mb
+    stats["cap_bytes_unit"] = "decimal_mb_1e6"
+    stats["target_train_bytes"] = cap
+    stats["effective_train_cap_bytes"] = effective_cap
+    stats["strict_balance"] = strict_balance
+    stats["shortfall_policy"] = shortfall_policy
+    stats["exhausted_sources"] = exhausted_sources
+    stats["train_eval_hash_overlap"] = len(split_hashes["train"] & split_hashes["eval"])
     stats["shards"] = sorted(p.relative_to(out_dir).as_posix()
                              for split in ("train", "eval") for p in (out_dir / split).glob("*.jsonl.gz"))
     with atomic_writer(out_dir / "clean_stats.json") as stream:
