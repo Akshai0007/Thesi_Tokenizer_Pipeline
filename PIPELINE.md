@@ -18,11 +18,11 @@ config (YAML) ──► ENGINE (never edited) ──► asks the registry for pl
 | # | Kind | You replace this when you want to… | Built-in files (`mltok/plugins/<kind>/`) | Config key |
 |---|---|---|---|---|
 | 1 | **source** | change/add a **dataset** | `hf_stream.py` (Hugging Face), `local_files.py` (your jsonl/txt/parquet), `synthetic.py` (tests) | `sources:` |
-| 2 | **filter** | change **what counts as a good document** | `length.py`, `ml_ratio.py`, `line_repetition.py` | `filters:` |
-| 3 | **normalizer** | change **text normalization** | `identity.py` (`none`), `nfc.py`, `malayalam.py` (`ml`) | `components.normalizer`, `search.factors.normalizer` |
-| 4 | **pretokenizer** | change **how text is cut before merging** | `whitespace.py` (`ws`), `word.py` (`word`) | `components.pretokenizer` |
-| 5 | **algorithm** | change **how the tokenizer is trained** | `mlbpe.py` (`mlbpe`, `mlbpe_plain`, `mlbpe_morph`), `hf_bpe.py`, `sentencepiece.py` (`spm_unigram`, `spm_bpe`) | `components.algorithm` |
-| 6 | **metric** | add/replace an **intrinsic measurement** | `basic.py`, `structure.py`, `roundtrip.py`, `stress.py` | `metrics:` |
+| 2 | **filter** | change **what counts as a good document** | `length.py`, `ml_ratio.py`, `line_repetition.py`, `decontaminate.py` (`decontaminate`) | `filters:` |
+| 3 | **normalizer** | change **text normalization** | `identity.py` (`none`), `nfc.py`, `malayalam.py` (`ml`), `malayalam_conservative.py` (`ml_conservative`) | `components.normalizer`, `search.factors.normalizer` |
+| 4 | **pretokenizer** | change **how text is cut before merging** | `whitespace.py` (`ws`), `word.py` (`word`), `script_runs.py`, `leading_space.py`, `leading_space_script_runs.py`, `lossless_word_prefix.py` | `components.pretokenizer` |
+| 5 | **algorithm** | change **how the tokenizer is trained** | `mlbpe.py`, `hf_bpe.py`, `sentencepiece.py`, `mom_bpe.py`, `picky_bpe.py`, `boundary_guarded_hybrid.py`, `boundary_guarded_hybrid_v2.py`, `ml_mingram.py` (`ml_mingram`) | `components.algorithm` |
+| 6 | **metric** | add/replace an **intrinsic measurement** | `basic.py`, `structure.py`, `roundtrip.py`, `stress.py`, `boundary_audit.py`, `boundary_offsets_v2.py`, `mom_surface.py` | `metrics:` |
 | 7 | **proxy_model** | change the **test language model** | `gpt.py` | `proxy.model` |
 | 8 | **selector** | change **how the winner is decided** | `default.py` | `selector:` |
 | 9 | **store** | change **where checkpoints are pushed / restored from** (Hugging Face, a directory, S3 ...) | `hf_hub.py`, `local_dir.py`, `none.py` | `store:` |
@@ -52,12 +52,13 @@ Anything not in this table (engine, lib) is meant to stay as is.
 | `mltok/lib/io.py` | Shard reading, word counting (multiprocess), alphabet selection, data fingerprints. |
 | `mltok/lib/marker.py` | The word-start marker `▁` (owned by the engine so normalizers/pre-tokenizers stay unaware of it). |
 | `mltok/lib/unicode_ml.py` | Malayalam character classes and the akshara (syllable) regex. |
+| `mltok/lib/mingram_core.py`, `mltok/lib/uniform_prefix.py`, `mltok/lib/orthographic_units.py`, `mltok/lib/hybrid_units_v2.py` | Guarded Hard-EM Unigram (`ml_mingram`), uniform word prefix transport, akshara/orthographic units, and v2 guarded hybrid seed construction. |
 | `mltok/lib/synth.py` | Synthetic text for smoke tests. |
 
 ### Plugins — the replaceable files: see the table in section 1.
 
-### Config and run scripts
-`configs/*.yaml` (smoke, scale_test, kaggle_dryrun, kaggle_small, dgx_confirm, dgx_final), `scripts/run_dgx.sh`, `scripts/build_zip.sh`, `notebooks/kaggle_runner.ipynb`.
+### Config, scripts, and verification
+`configs/*.yaml` (`smoke`, `scale_test`, `kaggle_dryrun`, `kaggle_small`, `dgx_confirm`, `dgx_final`, `dgx_full`, `dgx_final_mingram`), `scripts/run_dgx.sh`, `scripts/run_dgx_main_mingram.sh`, `scripts/build_zip.sh`, `experiments/mom_bpe/main_tok_verify.py`, `notebooks/kaggle_runner.ipynb`.
 
 ## 3. Dependency rules (enforced by tests)
 

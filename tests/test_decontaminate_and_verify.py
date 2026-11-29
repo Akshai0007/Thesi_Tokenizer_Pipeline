@@ -200,3 +200,53 @@ def test_main_tok_verify_and_dgx_final_config_dryrun(tmp_path, monkeypatch):
     assert os.environ.get("HF_HUB_DISABLE_XET") == "1"
     assert pushed["hub_upload"]["prefix"] == "main_tokenizer"
     assert pushed["hub_upload"]["files_uploaded"] >= 5
+
+
+def test_discover_artifact_dir_best_priority_and_mtime_fallback(tmp_path):
+    cfg_path = REPO / "configs/dgx_final_mingram.yaml"
+    runs_dir = tmp_path / "runs"
+    run_root = runs_dir / "disc_test"
+    older = run_root / "variants" / "z_variant"
+    newer = run_root / "variants" / "a_variant"
+    best = run_root / "best"
+    for d in (older, newer):
+        d.mkdir(parents=True)
+        (d / "ml-mingram.json").write_text("{}", encoding="utf-8")
+
+    # Set explicit mtimes so `newer` (even though alphabetically before `older`) wins by mtime
+    os.utime(older / "ml-mingram.json", (1_700_000_000, 1_700_000_000))
+    os.utime(newer / "ml-mingram.json", (1_700_001_000, 1_700_001_000))
+
+    overrides = [f"paths.runs={json.dumps(str(runs_dir))}", "name=disc_test"]
+    found_mtime = mtv._discover_artifact_dir(cfg_path, None, overrides)
+    assert found_mtime == newer.resolve()
+
+    # Once best/ml-mingram.json exists, it takes priority even if older than another variant
+    best.mkdir(parents=True)
+    (best / "ml-mingram.json").write_text("{}", encoding="utf-8")
+    os.utime(best / "ml-mingram.json", (1_699_000_000, 1_699_000_000))
+    found_best = mtv._discover_artifact_dir(cfg_path, None, overrides)
+    assert found_best == best.resolve()
+
+
+def test_missing_heldout_raises_and_cli_kv_parses_store_json(tmp_path, monkeypatch):
+    from mltok.cli import _kv
+
+    store_arg = 'store={"type":"hf_hub","repo":"Akzhai/mom-bpe-dgx-results-private","private":true,"prefix":"main_tokenizer"}'
+    parsed = _kv([store_arg, "components.vocab=64000", "split.max_train_mb=2000"])
+    assert parsed["store"] == {
+        "type": "hf_hub",
+        "repo": "Akzhai/mom-bpe-dgx-results-private",
+        "private": True,
+        "prefix": "main_tokenizer",
+    }
+    assert parsed["components.vocab"] == 64000
+    assert parsed["split.max_train_mb"] == 2000
+
+    art_dir = tmp_path / "art"
+    art_dir.mkdir()
+    monkeypatch.setattr(mtv, "load_mingram_backend", lambda _p: SimpleNamespace(vocab_size=800, encode_batch=lambda xs: [[0]], decode=lambda _ids: "ok", expected=lambda x: "ok"))
+    monkeypatch.setattr(mtv, "validate_autotokenizer", lambda _d, _b: {"class": "Stub", "vocab_size": 800, "plain_text_canonical_roundtrip": True})
+    missing = tmp_path / "does_not_exist.jsonl"
+    with pytest.raises(FileNotFoundError, match="Held-out file not found"):
+        mtv.verify_and_package(artifact_dir=art_dir, heldout_path=missing)

@@ -63,9 +63,13 @@ def _discover_artifact_dir(config_path: Path | None, artifact_dir: Path | None, 
 
     cfg = load_config(str(config_path), _kv(overrides or []))
     run_dir = Path(cfg["paths"]["runs"]) / cfg["name"]
-    mg_files = sorted(run_dir.rglob("ml-mingram.json"))
+    best_mg = run_dir / "best" / "ml-mingram.json"
+    if best_mg.is_file():
+        return best_mg.parent.resolve()
+    mg_files = list(run_dir.rglob("ml-mingram.json"))
     if not mg_files:
         raise FileNotFoundError(f"No ml-mingram.json found under {run_dir}")
+    mg_files.sort(key=lambda p: (p.stat().st_mtime, str(p)))
     return mg_files[-1].parent.resolve()
 
 
@@ -145,7 +149,7 @@ def _evaluate_ood(art_dir: Path, backend, hf_tok, heldout_path: Path) -> dict:
     total_bytes = sum(len(c.encode("utf-8")) for c in canon_texts)
     total_words = sum(len(c.split()) for c in canon_texts)
 
-    mg_encoded = backend.encode_batch(canon_texts)
+    mg_encoded = backend.encode_batch(docs_raw)
     mg_decoded = [backend.decode(ids) for ids in mg_encoded]
     mg_mismatches = sum(1 for dec, ref in zip(mg_decoded, canon_texts) if dec != ref)
     mg_total_ids = sum(len(x) for x in mg_encoded)
@@ -178,7 +182,7 @@ def _evaluate_ood(art_dir: Path, backend, hf_tok, heldout_path: Path) -> dict:
     }
 
     if hf_tok is not None:
-        hf_encoded = [e.ids for e in hf_tok.encode_batch(canon_texts, add_special_tokens=False)]
+        hf_encoded = [e.ids for e in hf_tok.encode_batch(docs_raw, add_special_tokens=False)]
         hf_decoded = [hf_tok.decode(ids, skip_special_tokens=False) for ids in hf_encoded]
         hf_mismatches = sum(1 for dec, ref in zip(hf_decoded, canon_texts) if dec != ref)
         hf_total_ids = sum(len(x) for x in hf_encoded)
@@ -220,7 +224,7 @@ def _render_tokenizer_card(art_dir: Path, backend, ood: dict | None, auto_info: 
         "Boundary-guarded Hard-EM Unigram tokenizer (`ml_mingram`) paired with `lossless_word_prefix`.",
         "",
         "## Configuration",
-        f"- **Vocabulary size**: `{backend.vocab_size:,}` (`7` specials, `256` UTF-8 byte fallbacks, `{len(art.get('scores', {})):,}` lexical tokens)",
+        f"- **Vocabulary size**: `{backend.vocab_size:,}` (`{len(backend.special_ids)}` specials, `{len(backend.fallback_ids)}` UTF-8 byte fallbacks, `{len(art.get('scores', {})):,}` lexical tokens)",
         f"- **Orthographic guard (`guard_milli` / `akshara_guard_milli`)**: `{art.get('orthographic_guard_milli')}` / `{art.get('akshara_guard_milli')}`",
         f"- **Alphabet coverage**: `{art.get('alphabet_coverage')}`",
         f"- **Uniform prefix transport**: `{art.get('uniform_prefix')}`",
@@ -289,7 +293,12 @@ def verify_and_package(
         raise AssertionError("MinGram backend failed basic probe round-trip")
 
     auto_info = validate_autotokenizer(art_dir, backend)
-    ood = _evaluate_ood(art_dir, backend, hf_tok, heldout_path) if heldout_path and heldout_path.is_file() else None
+    if heldout_path is not None:
+        if not heldout_path.is_file():
+            raise FileNotFoundError(f"Held-out file not found: {heldout_path}")
+        ood = _evaluate_ood(art_dir, backend, hf_tok, heldout_path)
+    else:
+        ood = None
 
     readme_path = art_dir / "README.md"
     readme_path.write_text(_render_tokenizer_card(art_dir, backend, ood, auto_info), encoding="utf-8")

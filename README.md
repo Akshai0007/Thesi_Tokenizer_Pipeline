@@ -1,7 +1,7 @@
 # mltok — Malayalam tokenizer pipeline (plug-in architecture)
 
 Train, compare and select a **from-scratch Malayalam tokenizer** on Kaggle (cheap selection) and then the DGX (final run).
-Output: a plain Hugging Face `tokenizer.json` (byte-fallback BPE, loads with `transformers` — no custom code).
+Output: a lossless `tokenizer.json` (plus guarded MinGram artifact `ml-mingram.json` for `ML-MinGram-WP-G1000`, loading with `transformers.AutoTokenizer` or `mltok.lib.mingram_core.load_mingram_backend`).
 
 **Everything swappable is one file.** Dataset, filters, normalizer, pre-tokenizer, training algorithm, metrics, proxy model,
 selection rule and checkpoint store are *plugins* that depend only on a small fixed contract, never on each other. Replace one file (or one config entry)
@@ -56,8 +56,9 @@ A fresh session restores automatically (`restore`) and the cache reuses everythi
 * `proxy.micro_batch` accumulates gradients so large vocabularies fit a 16 GB T4.
 
 ### DGX
-Two steps (decision: **SentencePiece Unigram, 48K**, see RESULTS_LOG.md): `scripts/run_dgx.sh 0 configs/dgx_confirm.yaml` (confirms 48K vs 32K/64K and Unigram vs best BPE with a larger proxy model), then `scripts/run_dgx.sh 0 configs/dgx_final.yaml` (trains the final tokenizer on all data).
-It waits until ≥ 60 GB of that A100 is free and utilisation is low, and caps its own CUDA allocator at 60 GB. `proxy.gpus` is an explicit list there — `auto` would use every GPU in the box.
+* **Current winning production recipe (`ML-MinGram-WP-G1000`, CPU-only):** `ml_mingram` (Hard-EM Unigram seeded from `boundary_guarded_hybrid_v2` with `G1000` guard / `akshara_guard_milli=1000`) + `ml_conservative` normalizer + `lossless_word_prefix` pre-tokenizer (`configs/dgx_final_mingram.yaml`).
+  * Launched via `bash scripts/run_dgx_main_mingram.sh`: strictly CPU-only (`CUDA_VISIBLE_DEVICES=""`, never touches GPU 7), runs held-out decontamination (`decontaminate` filter against FLORES-200 / validation JSONL), trains the `48,000`-vocab main tokenizer on a balanced 40/30/30 corpus mix, and runs `experiments/mom_bpe/main_tok_verify.py` (verifying `AutoTokenizer` round-trip, FLORES-200 OOD parity & akshara-break rate, tokenizer card + `production_manifest.json`, and optional private HF Hub upload under `main_tokenizer/frozen` with `HF_HUB_DISABLE_XET=1`).
+* **Earlier DGX proxy confirmation baseline (SentencePiece Unigram, 48K):** `scripts/run_dgx.sh 0 configs/dgx_confirm.yaml` and `scripts/run_dgx.sh 0 configs/dgx_final.yaml`. `scripts/run_dgx.sh` waits until ≥ 60 GB of the target A100 is free and utilisation is low, caps its own CUDA allocator at 60 GB, and avoids `gpus: auto`.
 
 ## How to read results
 `runs/<name>/report.md` ranks every variant and ends with a provenance block (plugin file hashes, data fingerprints).
@@ -67,7 +68,7 @@ The winner is picked among **eligible** variants only (lossless on eval docs *an
 Confounds: fixed context holds more text for low-fertility tokenizers; bigger vocabularies add embedding parameters (`n_nonembed` is logged). Confirm the Kaggle winner on the DGX proxy before the final run.
 
 ## Real runs
-See `RESULTS_LOG.md`. Run 1: SentencePiece Unigram beat our constrained BPE and stock BPE (script-integrity diagnostics did not predict that); it exposed a data-mix bug. Run 2 (balanced data): Unigram still wins by a clear margin over four BPE implementations; the constraint is neutral on BPB; vocabulary 32K → 48K → 64K improves BPB with diminishing returns.
+See `RESULTS_LOG.md`. Run 1 (Kaggle) showed SentencePiece Unigram beating constrained BPE and exposed a data-mix bug. Run 2 (balanced data) confirmed SentencePiece Unigram ahead of four BPE baselines. Next-Gen DGX Seed-17, 3-seed replication (`17/42/101`), and FLORES-200 562-doc OOD evaluations then established **`ML-MinGram-WP-G1000`** (`0.868765` vs `M48-Guard-9999` `0.880177` vs `M48` `0.880655` at 5M tokens) as the current winning architecture.
 
 ## Verified vs not verified (honest status)
 Verified in the dev sandbox (CPU, synthetic data): **122 tests pass** (2 GPU tests skip without CUDA): Python and HF normalizers/pre-tokenizers agree;

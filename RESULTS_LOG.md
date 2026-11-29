@@ -99,3 +99,31 @@ Keep this file honest: record what was measured, what it does *not* show, and wh
 1. Decide the target model size (it fixes the sensible vocabulary range), then confirm the top candidates on the DGX with the `small` proxy (≈ 85M non-embedding params, 2.5 GB text): Unigram 48K/64K vs best BPE.
 2. Test a mark-constrained Unigram (prune pieces that start with a combining mark): the one idea that combines what won with what the diagnostics suggested. Expect at best a tie on BPB (the constraint was neutral for BPE).
 3. If the model will become bilingual: repeat on a Malayalam+English mix before committing to a vocabulary.
+
+---
+
+## Run 3 (Next-Gen DGX Matched-Compute, 3-Seed Replication, and FLORES-200 OOD — `ML-MinGram-WP-G1000`)
+
+**Winning architecture:** `ML-MinGram-WP-G1000` (`ml_mingram` Hard-EM Unigram seeded from `boundary_guarded_hybrid_v2` + `lossless_word_prefix` + `G1000` guard / `akshara_guard_milli=1000` + `ml_conservative` normalizer, `48,000` vocab).
+
+### Seed-17 7-Arm Matched-Compute Evaluation (DGX, 48K vocab)
+| Variant | BPB (`fixed_training_tokens`) | Notes |
+|---|---:|---|
+| **`ML-MinGram-WP-G1000`** | **`0.868765`** | Winner (guarded Hard-EM Unigram + `lossless_word_prefix`) |
+| `M48-Guard-9999` | `0.880177` | Next-gen guarded hybrid BPE baseline |
+| `M48` | `0.880655` | Earlier frozen baseline |
+
+### 3-Seed Replication (`seeds 17, 42, 101`, mean ± std BPB)
+| Budget regime | `ML-MinGram-WP-G1000` | `M48-Guard-9999` | Delta |
+|---|---:|---:|---:|
+| `fixed_training_tokens` | **`0.870986 ± 0.001927`** | `0.880354 ± 0.001027` | `-0.009368` |
+| `fixed_source_bytes` | **`0.895292 ± 0.001765`** | `0.906197 ± 0.000576` | `-0.010905` |
+
+### Independent Held-Out FLORES-200 OOD (562 docs) & Guard Ablation
+* **FLORES-200 562-doc OOD BPB:** `ML-MinGram-WP-G1000` improves over `M48-Guard-9999` in both matched-compute budgets (`0.783140` vs `0.795716`, and `0.802788` vs `0.816009`).
+* **Runtime orthographic guard ablation (`ML-MinGram-WP-G1000` vs HF Rust export, FLORES-200 562 docs):** Guarded MinGram reduces akshara breaks from **`6.9997` → `4.4975` per 1k sites** while maintaining **`562/562` lossless canonical round-trip** (`0` mismatches for both).
+
+### Updated Production Configuration & Tooling
+* Config: `configs/dgx_final_mingram.yaml` (balanced 40/30/30 mix with `decontaminate` filter against FLORES-200 + validation JSONL).
+* Runner: `scripts/run_dgx_main_mingram.sh` (CPU-only, `CUDA_VISIBLE_DEVICES=""`, GPU 7 untouched, `HF_HUB_DISABLE_XET=1`).
+* Verification & card/manifest packaging: `experiments/mom_bpe/main_tok_verify.py`.
