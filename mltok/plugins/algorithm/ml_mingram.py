@@ -37,7 +37,7 @@ from mltok.lib.orthographic_guard import guarded_examples
 from mltok.lib.orthographic_units import merge_domains
 from mltok.lib.picky_training import fit
 from mltok.lib.uniform_prefix import ESC, SP, encode_transport
-from mltok.registry import fingerprint, keyhash, register
+from mltok.registry import keyhash, register
 
 
 @register("algorithm", "ml_mingram")
@@ -155,9 +155,7 @@ class MLMinGram(Algorithm):
             compat_key = keyhash(
                 CHECKPOINT_SCHEMA,
                 data_fp,
-                fingerprint("normalizer", {"type": ctx.normalizer.name, **ctx.normalizer.params}),
-                fingerprint("pretokenizer", {"type": ctx.pretokenizer.name, **ctx.pretokenizer.params})
-                if ctx.pretokenizer is not None else None,
+                native.to_str(),  # identity of the actual compiled normalizer and pretokenizer
                 self.fingerprint_dependencies(),
                 ctx.vocab,
                 list(ctx.specials),
