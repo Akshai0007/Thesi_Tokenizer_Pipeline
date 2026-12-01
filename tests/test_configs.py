@@ -17,6 +17,7 @@ SPLIT_KEYS = {
     "strict_balance",
     "shortfall_policy",
     "share_tolerance",
+    "min_train_fill",
 }
 RES_KEYS = {"workers", "threads", "max_word_types", "spm_max_mb", "max_docs_per_shard"}
 PROXY_KEYS = {"enabled", "top_k", "always_include", "model", "seq_len", "batch", "micro_batch", "gpus", "train_mb", "eval_mb", "epochs",
@@ -68,6 +69,12 @@ def test_dgx_final_trains_the_decided_design_on_all_data():
     c = yaml.safe_load((ROOT / "configs" / "dgx_final.yaml").read_text())
     assert registry.spec_of(c["components"]["algorithm"])["type"] == "spm_unigram" and c["components"]["vocab"] == 48000
     assert c["split"]["max_train_mb"] == 0 and c["proxy"]["enabled"] is False and not c["search"]["factors"]
+
+
+def test_mingram_production_realized_quotas_and_uncapped_exposure():
+    c = yaml.safe_load((ROOT / "configs" / "dgx_final_mingram.yaml").read_text())
+    assert c["production"] is True and c["components"]["vocab"] == 48000
+    assert c["resources"]["max_word_types"] == 0 and c["split"]["min_train_fill"] == .99
 
 
 def test_dgx_confirm_brackets_the_decision_with_seeds():

@@ -22,6 +22,7 @@ from pathlib import Path
 from . import registry
 from .lib.artifact_paths import unlinked_path
 from .lib.atomic import atomic_writer
+from .lib.corpus_audit import decontamination_content, validate_realized_quotas
 from .lib.io import data_fingerprint, iter_docs, list_shards
 from .snapshots import _lock
 
@@ -235,7 +236,8 @@ def _source_key(path) -> str:
 def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=64, max_train_mb=0,
                  balance=True, weights=None, strict_balance: bool = False,
                  shortfall_policy: str = "reallocate", share_tolerance: float = 0.03,
-                 canonical_normalizer=None, preserve_existing=False, raw_identity=None, log=print) -> dict:
+                 canonical_normalizer=None, preserve_existing=False, raw_identity=None,
+                 min_train_fill=None, log=print) -> dict:
     """Filters (plugins) + exact dedup + deterministic hash split + sharding.
     Text is NOT normalized here, so normalization remains an experimental factor.
 
@@ -268,6 +270,8 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
     w = {k: float((weights or {}).get(k, 1.0)) for k in keys}
     if any(not 0 < x < float("inf") for x in w.values()):
         raise ValueError("Source weights must be positive and finite")
+    if min_train_fill is not None and (not strict_balance or not canonical_normalizer or not max_train_mb):
+        raise ValueError("min_train_fill requires strict canonical byte allocation and a positive budget")
     canon = registry.make("normalizer", canonical_normalizer).normalize if canonical_normalizer else None
     out_dir = Path(out_dir)
     if preserve_existing:
@@ -282,10 +286,12 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
                     paths, generation, filters, eval_permille=eval_permille, shard_mb=shard_mb,
                     max_train_mb=max_train_mb, balance=balance, weights=weights, strict_balance=strict_balance,
                     shortfall_policy=shortfall_policy, share_tolerance=share_tolerance,
-                    canonical_normalizer=canonical_normalizer, raw_identity=raw_identity, log=log,
+                    canonical_normalizer=canonical_normalizer, raw_identity=raw_identity,
+                    min_train_fill=min_train_fill, log=log,
                 )
                 os.rename(generation, out_dir)
                 return stats
+    holdouts = decontamination_content(filters) if raw_identity is not None else None
     flt = [registry.make("filter", f) for f in filters]
     out_dir.mkdir(parents=True, exist_ok=True)
     pending = out_dir / ".mltok-cleaning"
@@ -446,6 +452,8 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
                         f"[clean] Strict balance violated for '{k}': actual={stats['train_share'].get(k, 0.0):.4f}, "
                         f"target={target_shares[k]:.4f}, tol={share_tolerance}"
                     )
+    if min_train_fill is not None:
+        validate_realized_quotas(train_by_src, cap, w, min_train_fill)
     decon_drops: dict[str, int] = {}
     for f in flt:
         dc = getattr(f, "drop_counts", None)
@@ -455,6 +463,9 @@ def clean_corpus(in_paths, out_dir, filters: list, *, eval_permille=5, shard_mb=
     if decon_drops:
         stats["decontaminate_drop_counts"] = decon_drops
     if raw_identity is not None:
+        if holdouts != decontamination_content(filters):
+            raise ValueError("Decontamination file content changed during cleaning")
+        stats["decontamination_content"] = holdouts
         stats["raw_identity"] = raw_identity
         stats["clean_fingerprints"] = {
             split: data_fingerprint(list_shards(out_dir / split)) for split in ("train", "eval")

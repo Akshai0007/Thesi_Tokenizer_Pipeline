@@ -71,6 +71,13 @@ def load_config(path: str, overrides: dict | None = None) -> dict:
                 or cfg.get("split", {}).get("strict_balance") is not True
                 or cfg.get("components", {}).get("normalizer") != json.loads(FLORES_RECEIPT.read_bytes())["normalizer"]):
             raise ValueError("Production requires strict source, balance and pinned FLORES policies")
+        if "min_train_fill" in cfg["split"]:
+            fill = cfg["split"]["min_train_fill"]
+            if (type(fill) not in (int, float) or not 0 < fill <= 1
+                    or cfg["components"].get("vocab") != 48000
+                    or cfg.get("resources", {}).get("max_word_types") != 0
+                    or cfg.get("resources", {}).get("max_docs_per_shard", 0)):
+                raise ValueError("Audited production requires min_train_fill in (0, 1], 48K vocabulary and full training exposure")
         store = spec_of(cfg.get("store", "none"))
         access = cfg.get("hub_access", "disabled")
         if access not in ("disabled", "restore", "sync"):
@@ -93,7 +100,11 @@ def _log(msg: str) -> None:
 def verified_clean_generation(cfg, required_heldout=None):
     from .lib.heldout import FLORES_RECEIPT
 
+    from .lib.corpus_audit import canonical_source_bytes, decontamination_content, validate_realized_quotas
+
     clean = Path(cfg["paths"]["clean"])
+    if (clean / ".mltok-cleaning").exists():
+        raise ValueError("Clean generation is incomplete")
     receipt = clean / "clean_stats.json"
     stats = json.loads(receipt.read_bytes())
     raw = stats.get("raw_identity", {})
@@ -105,6 +116,8 @@ def verified_clean_generation(cfg, required_heldout=None):
             or stats.get("train_bytes", 0) <= 0
             or (stats.get("target_train_bytes", 0) and stats["train_bytes"] > stats["target_train_bytes"])):
         raise ValueError("Cleaning receipt is incompatible with the production configuration")
+    if stats.get("decontamination_content") != decontamination_content(cfg["filters"]):
+        raise ValueError("Clean generation does not bind the current decontamination file contents")
     flores_digest = hashlib.sha256(FLORES_RECEIPT.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     refs = stats.get("heldout_identities", [])
     if len(refs) != 1 or refs[0].get("receipt_sha256") != flores_digest or (
@@ -113,6 +126,17 @@ def verified_clean_generation(cfg, required_heldout=None):
     actual = {k: data_fingerprint(list_shards(clean / k)) for k in ("train", "eval")}
     if actual != stats.get("clean_fingerprints"):
         raise ValueError("Cleaned corpus failed SHA-256 verification")
+    split = cfg["split"]
+    if "min_train_fill" in split:
+        cap = round(split["max_train_mb"] * 1_000_000)
+        weights = split.get("weights") or {spec["id"]: 1 for spec in cfg["sources"]}
+        normalize = make("normalizer", cfg["components"]["normalizer"]).normalize
+        totals = canonical_source_bytes(list_shards(clean / "train"), normalize)
+        validate_realized_quotas(totals, cap, weights, split["min_train_fill"])
+        recorded = {key.removeprefix("train_bytes_"): value for key, value in stats.items()
+                    if key.startswith("train_bytes_")}
+        if (stats["train_bytes"] != sum(totals.values()) or recorded != totals or stats["target_train_bytes"] != cap):
+            raise ValueError("Realized canonical bytes differ from the clean receipt")
     return {"receipt_sha256": file_identity(receipt)[1], **actual}
 
 
@@ -259,7 +283,15 @@ class Run:
                 or not required <= files.keys() or not files.keys() <= required | {"chat_template.jinja"}
                 or files != production_tokenizer_inventory(directory, files)):
             raise ValueError("Incomplete or incompatible production tokenizer identity")
+        if "min_train_fill" in self.cfg["split"]:
+            native = json.loads((directory / "ml-mingram.json").read_bytes())
+            self.require_production_occupancy(record, len(native["scores"]) + len(native["specials"]) + 256)
         return record
+
+    def require_production_occupancy(self, record, actual):
+        if (self.cfg.get("production") is True and "min_train_fill" in self.cfg["split"]
+                and (record.get("occupied_vocab") != 48000 or actual != 48000)):
+            raise ValueError("Production tokenizer must occupy exactly 48,000 IDs")
 
     def production_tokenizer_identity(self, v):
         return {"configuration": identity({k: self.cfg[k] for k in (
@@ -291,6 +323,8 @@ class Run:
                            out_dir=d, word_counts=wc, shard_paths=self.train_shards, resources=resources, log=_log)
         t0 = time.time()
         be, info = algo.train(ctx)
+        if production and "min_train_fill" in self.cfg["split"]:
+            self.require_production_occupancy(info, len(be._pieces))
         info = {**info, "train_seconds_total": round(time.time() - t0, 1)}
         mass = info.get("word_mass_covered")
         if mass is not None and mass < 0.97:

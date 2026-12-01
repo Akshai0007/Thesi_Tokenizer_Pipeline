@@ -154,6 +154,7 @@ def test_verified_production_fit_rejects_tampered_completion(tmp_path, monkeypat
     cfg["sources"] = [{"type": "synthetic", "id": "syn", "docs": 50, "seed": 17}]
     cfg["filters"] = [{"type": "decontaminate", "strict": True, "receipt_path": str(receipt), "paths": [str(hold)]}]
     cfg["split"].update(max_train_mb=1, eval_permille=150, weights={"syn": 1})
+    cfg["split"].pop("min_train_fill")  # This legacy-sized fixture exercises production artifact integrity.
     cfg["components"]["vocab"] = 700
     cfg["resources"].update(workers=1, threads=1, max_word_types=200)
     cfg["search"]["eval_docs"] = 10
