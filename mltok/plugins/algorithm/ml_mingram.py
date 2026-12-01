@@ -1,5 +1,6 @@
 """Candidate C: ML-MinGram (Akshara-Safe Guarded-BPE-Seeded Hard-EM Unigram)."""
 
+import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
@@ -64,6 +65,7 @@ class MLMinGram(Algorithm):
         hybrid_min_count=8,
         atom_cap=512,
         require_full_vocabulary=False,
+        stage4_bare_akshara_seed_limit=0,
     ):
         if not isinstance(seed_multiplier, (int, float)) or isinstance(seed_multiplier, bool) or seed_multiplier < 1.0:
             raise ValueError("seed_multiplier must be >= 1.0")
@@ -102,6 +104,9 @@ class MLMinGram(Algorithm):
         self.hybrid_min_count = hybrid_min_count
         self.atom_cap = atom_cap
         self.require_full_vocabulary = require_full_vocabulary
+        if type(stage4_bare_akshara_seed_limit) is not int or stage4_bare_akshara_seed_limit < 0:
+            raise ValueError("stage4_bare_akshara_seed_limit must be a nonnegative integer")
+        self.stage4_bare_akshara_seed_limit = stage4_bare_akshara_seed_limit
 
     @staticmethod
     def variant_label(spec):
@@ -136,6 +141,9 @@ class MLMinGram(Algorithm):
 
         limit = ctx.resources.get("max_docs_per_shard", 0)
         max_types = ctx.resources.get("max_word_types", 0)
+        augmentation_limit = self.stage4_bare_akshara_seed_limit
+        if augmentation_limit and (max_types or limit):
+            raise ValueError("Stage 4 requires uncapped types and whole training shards")
         data_fp = data_fingerprint(ctx.shard_paths)
         target_lexical_vocab = ctx.vocab - len(ctx.specials) - 256
         if target_lexical_vocab < 2:
@@ -174,10 +182,17 @@ class MLMinGram(Algorithm):
                 self.hybrid_min_count,
                 self.atom_cap,
             )
+            validate = partial(validate_mingram_state, seed_budget=seed_budget, forced=extra_forced)
+            if augmentation_limit:
+                from mltok.lib.stage4_seed import validate_augmented_state
+
+                compat_key = keyhash(compat_key, augmentation_limit, implementation_identity("stage4_seed.py"))
+                validate = partial(validate_augmented_state, seed_budget=seed_budget, forced=extra_forced,
+                                   limit=augmentation_limit)
             keep_gens = int(ctx.resources.get("checkpoint_keep", 2))
             ckpt_mgr = CheckpointManager(
                 ckpt_dir, compat_key=compat_key, keep_generations=keep_gens,
-                validate=partial(validate_mingram_state, seed_budget=seed_budget, forced=extra_forced),
+                validate=validate,
             )
             loaded = ckpt_mgr.load_latest()
             if loaded is not None:
@@ -262,6 +277,16 @@ class MLMinGram(Algorithm):
             if on_ckpt is not None:
                 on_ckpt("seed_bpe", 0)
 
+        augmentation = None
+        if augmentation_limit:
+            from mltok.lib.stage4_seed import select_bare_aksharas
+
+            augmentation = state_payload.get("stage4_seed")
+            if augmentation is None:
+                augmentation = select_bare_aksharas(counts, seed_vocabulary, augmentation_limit)
+                state_payload = {**state_payload, "stage4_seed": augmentation}
+            seed_vocabulary = seed_vocabulary + [row["unit"] for row in augmentation["selected_units"]]
+
         selected_counts = dict(selected)
         protected = set(alphabet) | set(extra_forced)
         if ckpt_mgr is not None or on_ckpt is not None:
@@ -293,7 +318,7 @@ class MLMinGram(Algorithm):
             )
 
         occupied = len(scores) + len(ctx.specials) + 256
-        if self.require_full_vocabulary and occupied != ctx.vocab:
+        if (self.require_full_vocabulary or augmentation_limit) and occupied != ctx.vocab:
             raise ValueError(f"ML-MinGram filled {occupied} of {ctx.vocab} requested slots")
 
         fallback_cost = max(20.0, -min(scores.values(), default=-10.0) + 5.0)
@@ -332,7 +357,31 @@ class MLMinGram(Algorithm):
                 uniform_prefix=use_uniform,
             )
 
+        augmentation_metadata = {}
+        if augmentation is not None:
+            from mltok.lib.atomic import atomic_writer
+            from mltok.lib.mingram_core import is_malayalam_dangling
+            from mltok.lib.stage4_seed import RECEIPT
+
+            chosen = [row["unit"] for row in augmentation["selected_units"]]
+            after_filter = [unit for unit in chosen if not self.filter_malayalam_dangling
+                            or unit in protected or not is_malayalam_dangling(unit)]
+            survivors = [unit for unit in chosen if unit in scores]
+            receipt = {**augmentation, "post_dangling_filter_count": len(after_filter),
+                       "surviving_final_vocab_count": len(survivors), "surviving_units": survivors}
+            path = Path(ctx.out_dir) / RECEIPT
+            data = (json.dumps(receipt, sort_keys=True, ensure_ascii=False) + "\n").encode()
+            try:
+                with atomic_writer(path, overwrite=False) as stream:
+                    stream.write(data)
+            except FileExistsError:
+                if path.read_bytes() != data:
+                    raise ValueError("Existing Stage 4 augmentation receipt differs") from None
+            augmentation_metadata = {"stage4_seed_augmentation": {"file": RECEIPT,
+                                                                  "sha256": hashlib.sha256(data).hexdigest()}}
+
         return backend, {
+            **augmentation_metadata,
             **exposure,
             **em_stats,
             "seed_budget": seed_budget,

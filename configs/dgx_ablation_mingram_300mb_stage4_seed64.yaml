@@ -1,0 +1,66 @@
+# CPU-only Stage 4 ablation. Set --clean to the verified T300-U generation.
+name: seed64
+production: true
+paths:
+  raw: /jupyter/socse.user63/nextgen-work/main-tok/raw
+  clean: /jupyter/socse.user63/nextgen-work/profile-300mb/clean
+  runs: /jupyter/socse.user63/mingram-stage4-ablation/runs
+
+ingest:
+  strict_sources: true
+
+sources:
+  - {type: hf_stream, id: fineweb2, hf: HuggingFaceFW/fineweb-2, name: mal_Mlym, revision: af9c13333eb981300149d5ca60a8e9d659b276b9, license: odc-by, split: train, text: text, max_docs: 350000}
+  - {type: hf_stream, id: wikipedia, hf: wikimedia/wikipedia, name: 20231101.ml, revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa, license: cc-by-sa-3.0, split: train, text: text}
+  - {type: hf_stream, id: sangraha, hf: ai4bharat/sangraha, data_dir: verified/mal, revision: 8b813c3f62d37b2fa174d68c31e8b35ae2fe85e8, license: cc-by-4.0, split: train, text: text}
+
+filters:
+  - {type: length, min_chars: 80, max_chars: 300000}
+  - {type: ml_ratio, min_ratio: 0.5}
+  - {type: line_repetition}
+  - {type: decontaminate, strict: true, receipt_path: experiments/mom_bpe/flores200_heldout_receipt_v1.json, paths: [/jupyter/socse.user63/nextgen-work/local_uploads/flores200_mal_Mlym_heldout.jsonl], optional_paths: [/jupyter/socse.user63/nextgen-work/local_uploads/validation.jsonl]}
+
+split:
+  eval_permille: 3
+  shard_mb: 64
+  max_train_mb: 300
+  balance: true
+  strict_balance: true
+  shortfall_policy: scale_down
+  share_tolerance: 0.03
+  weights: {fineweb2: 0.4, sangraha: 0.3, wikipedia: 0.3}
+
+components:
+  normalizer: ml_conservative
+  pretokenizer: lossless_word_prefix
+  algorithm:
+    type: ml_mingram
+    stage4_bare_akshara_seed_limit: 64
+    seed_multiplier: 1.15
+    guard_milli: 1000
+    akshara_guard_milli: 1000
+    picky_threshold_milli: 900
+    alphabet_coverage: 0.9999
+    shrink_factor: 0.75
+    em_iters: 2
+    final_em_iters: 2
+    filter_malayalam_dangling: true
+    uniform_prefix: auto
+    export_hf_json: true
+    hybrid_min_count: 8
+    atom_cap: 512
+    require_full_vocabulary: false
+  vocab: 48000
+
+resources:
+  workers: 32
+  threads: 32
+  max_word_types: 0
+
+search: {eval_docs: 50000, combine: false, factors: {}}
+metrics: [basic, structure, roundtrip, stress]
+selector: {type: default}
+store: none
+sync: {enabled: false}
+proxy: {enabled: false}
+baselines: []
